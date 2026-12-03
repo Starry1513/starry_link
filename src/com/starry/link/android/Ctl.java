@@ -42,6 +42,23 @@ public class Ctl extends AccessibilityService {
 
     static boolean on() { return inst != null; }
 
+    /** 自愈：系统杀过两次的无障碍服务会被标成「崩溃」不再绑定。有 WRITE_SECURE_SETTINGS（电脑 adb 授过一次）就把设置重写一遍，系统会重新绑定。 */
+    static void heal(android.content.Context c) {
+        if (inst != null) return;
+        try {
+            if (c.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") != android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+            android.content.ContentResolver cr = c.getContentResolver();
+            String me = c.getPackageName() + "/" + Ctl.class.getName();
+            String cur = android.provider.Settings.Secure.getString(cr, android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (cur == null || !cur.contains(me)) return;   // 用户自己关掉的：不动
+            StringBuilder rest = new StringBuilder();
+            for (String x : cur.split(":")) if (!x.isEmpty() && !x.equals(me)) { if (rest.length() > 0) rest.append(':'); rest.append(x); }
+            android.provider.Settings.Secure.putString(cr, android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, rest.toString());
+            Thread.sleep(800);
+            android.provider.Settings.Secure.putString(cr, android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, rest.length() > 0 ? rest + ":" + me : me);
+        } catch (Exception ignored) { }
+    }
+
     @Override protected void onServiceConnected() {
         inst = this;
         new Thread(new Runnable() { public void run() { serve(); } }, "starry-ctl").start();

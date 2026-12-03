@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.starry.link"
-    android:versionCode="14"
-    android:versionName="0.6.0">
+    android:versionCode="15"
+    android:versionName="0.6.1">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
 
@@ -20,6 +20,7 @@
     <!-- 设备详情（starry.report）：数应用、今天的使用时长（使用情况访问要用户在系统设置里给） -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
     <!-- 蓝牙模块（原群星闪耀）：Android 12+ 不拿位置权限 -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />

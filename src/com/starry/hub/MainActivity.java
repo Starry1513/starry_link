@@ -53,7 +53,10 @@ public class MainActivity extends Activity {
     private int accent() { try { return Color.parseColor(Beacon.prefs(this).getString("accent", "")); } catch (Exception e) { return StarField.accent(themeIdx()); } }
 
     /** 面板网页换主题时告诉 App：状态栏、加载页跟着变 */
+    private Button star;
     public class Bridge {
+        /** 面板「星链」页里的「本机星链」按钮：进原生的群星链接页（配对、聊天、发文件） */
+        @JavascriptInterface public void openLink() { ui.post(new Runnable() { public void run() { MainActivity.this.openLink(); } }); }
         @JavascriptInterface public void theme(final String key, final String acc) {
             Beacon.prefs(MainActivity.this).edit().putString("theme", key).putString("accent", acc == null ? "" : acc).apply();
             ui.post(new Runnable() { public void run() { paintBars(); if (sky != null) sky.setTheme(themeIdx()); } });
@@ -83,7 +86,7 @@ public class MainActivity extends Activity {
             @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
                 if (r.isForMainFrame()) { show("连不上群星：" + e.getDescription() + "\n重新找…"); ui.postDelayed(new Runnable() { public void run() { connect(); } }, 3000); }
             }
-            @Override public void onPageFinished(WebView v, String url) { if (url != null && !url.contains("/login")) cover.setVisibility(View.GONE); }
+            @Override public void onPageFinished(WebView v, String url) { if (url != null && !url.contains("/login")) { cover.setVisibility(View.GONE); if (star != null) star.setVisibility(View.GONE); } }
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
                 Uri u = r.getUrl();
                 if (hub != null && hub.equals(u.getHost() + ":" + u.getPort())) return false;
@@ -129,8 +132,8 @@ public class MainActivity extends Activity {
         paintBars();
 
         Beacon.start(this);    // = 群星链接常驻服务
-        // 星链按钮：右下角，随时进原生的群星链接页（配对、聊天、发文件）
-        Button star = new Button(this); star.setText("✦ 星链"); star.setAllCaps(false); star.setTextColor(Color.WHITE);
+        // 星链按钮：只在还没连上面板时显示（连上后入口在面板「星链」页的「本机星链」按钮，不和底栏重叠）
+        star = new Button(this); star.setText("✦ 星链"); star.setAllCaps(false); star.setTextColor(Color.WHITE);
         star.setBackground(StarField.button(this, accent(), true));
         star.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { openLink(); } });
         FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
@@ -169,7 +172,7 @@ public class MainActivity extends Activity {
         return true;
     }
 
-    private void show(final String s) { ui.post(new Runnable() { public void run() { cover.setVisibility(View.VISIBLE); msg.setText(s); } }); }
+    private void show(final String s) { ui.post(new Runnable() { public void run() { cover.setVisibility(View.VISIBLE); if (star != null) star.setVisibility(View.VISIBLE); msg.setText(s); } }); }
 
     /** 按顺序试每个地址，第一个能连上的就用 */
     private void connect() {

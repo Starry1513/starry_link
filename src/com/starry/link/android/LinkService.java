@@ -142,7 +142,11 @@ public class LinkService extends Service implements LinkManager.Host {
         new Thread(new Runnable() { public void run() { boot(); } }, "starry-boot").start();
     }
 
+    private static volatile boolean healing;
     private void boot() {
+        // 星链控制被系统杀了：开机后和之后每 5 分钟自愈一次
+        if (!healing) { healing = true;
+        new Thread(new Runnable() { public void run() { while (true) { try { Thread.sleep(15000); Ctl.heal(LinkService.this); Thread.sleep(285000); } catch (Exception e) { return; } } } }, "starry-ctl-heal").start(); }
         // 通知同步：有些系统（ColorOS 平板）授权了也不主动绑定，开服务时请求系统重新绑一次
         try { if (NotifListener.enabled(this) && NotifListener.inst == null)
             android.service.notification.NotificationListenerService.requestRebind(new android.content.ComponentName(this, NotifListener.class)); } catch (Exception e) { log("请求绑定通知服务失败：" + e.getMessage()); }
