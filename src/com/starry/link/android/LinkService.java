@@ -159,7 +159,7 @@ public class LinkService extends Service implements LinkManager.Host {
             if (!name.equals(me.name)) { me.name = name; me.save(new File(dir, "id")); }
             List<String> caps = Arrays.asList(Packet.PING, Packet.CLIPBOARD, Packet.CLIPBOARD_CONNECT, SHARE, FIND, BATTERY,
                     CHAT, ACK, LinkManager.PRESENCE, HUBCFG, REPORT_REQ,
-                    NotifListener.NOTIF, NotifListener.NREPLY, NotifListener.NREQ, RUNCMD, RUNREQ);
+                    NotifListener.NOTIF, NotifListener.NREPLY, NotifListener.NREQ, RUNCMD, RUNREQ, Usage.REQ);
             LinkManager l = new LinkManager(me, new TrustStore(new File(dir, "trusted")), this, caps, caps);
             for (String h : prefs(this).getString("unicast", "").split("[,\\s]+")) if (!h.trim().isEmpty()) l.addUnicastTarget(h.trim());
             l.start();
@@ -344,6 +344,13 @@ public class LinkService extends Service implements LinkManager.Host {
                 try { r.set("sections", Report.build(LinkService.this)); } catch (Exception e) { r.set("error", String.valueOf(e)); }
                 d.send(r);
             } }, "starry-report").start();
+        } else if (Usage.REQ.equals(p.type)) {   // 电脑要使用记录（群星学习：电脑没开的那段时间手机在干啥）
+            final String rid = p.getString("rid", ""); final long since = p.getLong("since", 0);
+            new Thread(new Runnable() { public void run() {
+                Packet r = new Packet(Usage.RES).set("rid", rid);
+                try { Usage.fill(LinkService.this, since, r); } catch (Exception e) { r.set("error", String.valueOf(e)); }
+                d.send(r);
+            } }, "starry-usage").start();
         } else if (HUBCFG.equals(p.type)) {
             String hubs = p.getString("hubs", ""), key = p.getString("key", ""), hid = p.getString("id", "");
             if (hubs.isEmpty() || key.isEmpty()) return;
