@@ -1,0 +1,227 @@
+package com.starry.hub;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.IntentFilter;
+
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+
+/**
+ * 群星（安卓）：全屏打开电脑上的 Starry Hub 面板（和托盘面板同一个页面，所有功能都在），
+ * 同时常驻"信标"让电脑在局域网里认出这台设备。
+ * 地址按顺序试（先局域网再 Tailscale），用口令登录（局域网里也能用，不用开 Tailscale）。
+ * 电脑可以用 adb 一键写入配置：am start -n com.starry.hub/.MainActivity --es id pad --es secret … --es hub "192.168.0.229:8787,100.79.92.113:8787"
+ */
+public class MainActivity extends Activity {
+    private WebView web;
+    private TextView msg;
+    private LinearLayout cover;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private String hub = null;
+    private ValueCallback<Uri[]> fileCb;
+    private StarField sky;
+    static final String[] THEME_KEYS = {"nebula", "aurora", "gold", "crimson", "ice", "deep"};
+    private int themeIdx() { String t = Beacon.prefs(this).getString("theme", "nebula"); for (int i = 0; i < THEME_KEYS.length; i++) if (THEME_KEYS[i].equals(t)) return i; return 0; }
+    private int accent() { try { return Color.parseColor(Beacon.prefs(this).getString("accent", "")); } catch (Exception e) { return StarField.accent(themeIdx()); } }
+
+    /** 面板网页换主题时告诉 App：状态栏、加载页跟着变 */
+    public class Bridge {
+        @JavascriptInterface public void theme(final String key, final String acc) {
+            Beacon.prefs(MainActivity.this).edit().putString("theme", key).putString("accent", acc == null ? "" : acc).apply();
+            ui.post(new Runnable() { public void run() { paintBars(); if (sky != null) sky.setTheme(themeIdx()); } });
+        }
+    }
+    private void paintBars() { int b = StarField.base(themeIdx()); getWindow().setStatusBarColor(b); getWindow().setNavigationBarColor(b); if (web != null) web.setBackgroundColor(b); }
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        take(getIntent());
+
+        FrameLayout root = new FrameLayout(this);
+        sky = new StarField(this, themeIdx());
+        root.addView(sky, new FrameLayout.LayoutParams(-1, -1));
+        web = new WebView(this);
+        web.addJavascriptInterface(new Bridge(), "StarryNative");
+        WebSettings s = web.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        s.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        s.setUserAgentString(s.getUserAgentString() + " StarryHubAndroid/1.0");
+        web.setBackgroundColor(Color.TRANSPARENT);
+        web.setWebViewClient(new WebViewClient() {
+            @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
+                if (r.isForMainFrame()) { show("连不上群星：" + e.getDescription() + "\n重新找…"); ui.postDelayed(new Runnable() { public void run() { connect(); } }, 3000); }
+            }
+            @Override public void onPageFinished(WebView v, String url) { if (url != null && !url.contains("/login")) cover.setVisibility(View.GONE); }
+            @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                Uri u = r.getUrl();
+                if (hub != null && hub.equals(u.getHost() + ":" + u.getPort())) return false;
+                try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception ignored) { }   // 外部链接交给浏览器
+                return true;
+            }
+        });
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {   // 面板里"发文件"
+                if (fileCb != null) fileCb.onReceiveValue(null);
+                fileCb = cb;
+                try { startActivityForResult(p.createIntent(), 9); } catch (Exception e) { fileCb = null; return false; }
+                return true;
+            }
+        });
+        root.addView(web, new FrameLayout.LayoutParams(-1, -1));
+
+        cover = new LinearLayout(this);
+        cover.setOrientation(LinearLayout.VERTICAL);
+        cover.setGravity(Gravity.CENTER);
+        cover.setBackgroundColor(Color.TRANSPARENT);
+        TextView t = new TextView(this);
+        t.setText("✦  群 星");
+        t.setTextSize(34);
+        t.setLetterSpacing(0.2f);
+        t.setTextColor(accent());
+        t.setShadowLayer(24, 0, 0, accent());
+        t.setGravity(Gravity.CENTER);
+        cover.addView(t);
+        TextView en = new TextView(this);
+        en.setText("S T A R R Y   H U B");
+        en.setTextSize(11);
+        en.setTextColor(0x99A4ADC2);
+        en.setGravity(Gravity.CENTER);
+        cover.addView(en);
+        msg = new TextView(this);
+        msg.setTextColor(Color.rgb(164, 173, 194));
+        msg.setGravity(Gravity.CENTER);
+        msg.setPadding(40, 30, 40, 30);
+        cover.addView(msg);
+        root.addView(cover, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
+        paintBars();
+
+        Beacon.start(this);    // = 群星链接常驻服务
+        // 星链按钮：右下角，随时进原生的群星链接页（配对、聊天、发文件）
+        Button star = new Button(this); star.setText("✦ 星链"); star.setAllCaps(false); star.setTextColor(Color.WHITE);
+        star.setBackground(StarField.button(this, accent(), true));
+        star.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { openLink(); } });
+        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+        int m = (int) (16 * getResources().getDisplayMetrics().density); sp.setMargins(m, m, m, m + m);
+        root.addView(star, sp);
+        // 电脑经星链发来中台地址 + 口令（配对过才会发）→ 自动连上
+        cfgRx = new BroadcastReceiver() { public void onReceive(Context c, Intent i) { ui.post(new Runnable() { public void run() { recreate(); } }); } };
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(cfgRx, new IntentFilter(Beacon.CFG_ACTION), Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(cfgRx, new IntentFilter(Beacon.CFG_ACTION));
+        if (Beacon.configured(this)) connect(); else waitPairing();
+    }
+    private BroadcastReceiver cfgRx;
+    @Override protected void onDestroy() { try { unregisterReceiver(cfgRx); } catch (Exception ignored) { } super.onDestroy(); }
+    private void openLink() { startActivity(new Intent(this, com.starry.link.android.MainActivity.class)); }
+
+    /** 还没拿到中台地址：不让人手填口令，引导去星链和电脑配对（配好电脑会自动把地址和口令发过来） */
+    private void waitPairing() {
+        cover.setVisibility(View.VISIBLE);
+        msg.setText("还没连上电脑上的群星\n\n点右下角「✦ 星链」，和电脑「群星·MSI」配对一次，\n电脑会自动把地址发过来，这里就连上了（不用输口令）");
+        Button manual = new Button(this); manual.setText("手动填写（备用）"); manual.setAllCaps(false); manual.setTextColor(0x99A4ADC2);
+        manual.setBackgroundColor(Color.TRANSPARENT);
+        manual.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { setupForm(); } });
+        cover.addView(manual);
+    }
+
+    @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); if (take(i)) { Beacon.start(this); connect(); } }
+
+    /** 电脑用 adb 传进来的配置 */
+    private boolean take(Intent in) {
+        if (in == null || !in.hasExtra("secret")) return false;
+        SharedPreferences.Editor e = Beacon.prefs(this).edit().putString("secret", in.getStringExtra("secret"));
+        if (in.hasExtra("id")) e.putString("id", in.getStringExtra("id"));
+        if (in.hasExtra("name")) e.putString("name", in.getStringExtra("name"));
+        if (in.hasExtra("hub")) e.putString("hub", in.getStringExtra("hub"));
+        e.apply();
+        return true;
+    }
+
+    private void show(final String s) { ui.post(new Runnable() { public void run() { cover.setVisibility(View.VISIBLE); msg.setText(s); } }); }
+
+    /** 按顺序试每个地址，第一个能连上的就用 */
+    private void connect() {
+        show("正在找电脑上的群星…");
+        new Thread(new Runnable() { public void run() {
+            final String key = Beacon.secret(MainActivity.this);
+            for (String h : Beacon.hubs(MainActivity.this).split(",")) {
+                h = h.trim(); if (h.isEmpty()) continue;
+                try {
+                    HttpURLConnection c = (HttpURLConnection) new URL("http://" + h + "/api/agent/ping?id=" + Beacon.id(MainActivity.this)).openConnection();
+                    c.setConnectTimeout(2500); c.setReadTimeout(3000);
+                    c.setRequestProperty("Authorization", "Bearer " + key);
+                    int code = c.getResponseCode(); c.disconnect();
+                    if (code == 200) {
+                        hub = h;
+                        final String url = "http://" + h + "/login?key=" + URLEncoder.encode(key, "UTF-8");
+                        ui.post(new Runnable() { public void run() { web.loadUrl(url); } });
+                        return;
+                    }
+                } catch (Exception ignored) { }
+            }
+            show("找不到电脑上的群星\n（电脑开着吗？同一个 Wi-Fi 或 Tailscale 连着吗？）\n10 秒后再试");
+            ui.postDelayed(new Runnable() { public void run() { connect(); } }, 10000);
+        }}).start();
+    }
+
+    private void setupForm() {
+        cover.removeAllViews();
+        cover.setPadding(60, 60, 60, 60);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(48, 40, 48, 40);
+        card.setBackground(StarField.glass(this, accent()));
+        cover.addView(card, new LinearLayout.LayoutParams(Math.min(getResources().getDisplayMetrics().widthPixels - 120, 1100), -2));
+        LinearLayout box = cover; cover = card;
+        TextView t = new TextView(this); t.setText("✦ 连接群星"); t.setTextSize(24); t.setTextColor(accent()); t.setShadowLayer(16, 0, 0, accent()); cover.addView(t);
+        final EditText h = new EditText(this); h.setHint("电脑地址，例如 192.168.0.229:8787,100.79.92.113:8787"); h.setText("192.168.0.229:8787,100.79.92.113:8787"); h.setTextColor(Color.WHITE); cover.addView(h);
+        final EditText k = new EditText(this); k.setHint("口令（群星 config.json 的 beacon.secret）"); k.setTextColor(Color.WHITE); cover.addView(k);
+        final EditText i = new EditText(this); i.setHint("这台设备在群星里的 id，例如 pad"); i.setText(Build.MODEL.toLowerCase().replace(' ', '-')); i.setTextColor(Color.WHITE); cover.addView(i);
+        Button go = new Button(this); go.setText("连接"); go.setTextColor(Color.WHITE); go.setBackground(StarField.button(this, accent(), true));
+        go.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            Beacon.prefs(MainActivity.this).edit().putString("hub", h.getText().toString().trim()).putString("secret", k.getText().toString().trim())
+                .putString("id", i.getText().toString().trim()).apply();
+            recreate();
+        }});
+        cover.addView(go);
+        cover = box;
+    }
+
+    @Override protected void onActivityResult(int req, int res, Intent data) {
+        if (req == 9 && fileCb != null) { fileCb.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data)); fileCb = null; }
+    }
+
+    @Override public void onBackPressed() { if (web.canGoBack()) web.goBack(); else moveTaskToBack(true); }
+}

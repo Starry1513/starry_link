@@ -1,0 +1,657 @@
+package com.starry.link.android;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.database.Cursor;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
+import android.media.RingtoneManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.BatteryManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.provider.Settings;
+import android.util.Log;
+
+import com.starry.link.core.Identity;
+import com.starry.link.core.LinkManager;
+import com.starry.link.core.Packet;
+import com.starry.link.core.Payloads;
+import com.starry.link.core.TrustStore;
+
+import java.io.File;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/** 常驻服务：跑 KDE 兼容内核；配对、Ping、剪贴板、文件/文字/链接、找手机、电量、群星聊天 */
+public class LinkService extends Service implements LinkManager.Host {
+    // 通知栏小图标：群星星座（res/drawable-*/ic_stat_starry.png）；这套打包不生成 R 类，按名字查，找不到退回系统星星
+    static int statIcon(android.content.Context c) {
+        int id = c.getResources().getIdentifier("ic_stat_starry", "drawable", c.getPackageName());
+        return id != 0 ? id : android.R.drawable.star_on;
+    }
+
+    static final String TAG = "StarryLink";
+    static final String CH_SVC = "svc", CH_PAIR = "pair", CH_MSG = "msg", CH_FIND = "find", CH_FILE = "file";
+    static final String A_ACCEPT = "accept", A_REJECT = "reject", A_PAIR = "pair", A_UNPAIR = "unpair",
+            A_PING = "ping", A_ANNOUNCE = "announce", A_RING = "ring", A_SENDCLIP = "sendclip", A_STOPRING = "stopring",
+            A_CONFIG = "config", A_CHAT = "chat", A_SENDFILE = "sendfile", A_BLE = "ble";
+    static final String SHARE = "kdeconnect.share.request", FIND = "kdeconnect.findmyphone.request",
+            BATTERY = "kdeconnect.battery", CHAT = "starry.chat", ACK = "starry.ack",
+            HUBCFG = "starry.hubcfg",
+            REPORT_REQ = "starry.report.request", REPORT = "starry.report",
+            RUNCMD = "kdeconnect.runcommand", RUNREQ = "kdeconnect.runcommand.request";   // 电脑命令：电脑发来命令列表，手机上点一下让电脑执行   // 电脑面板看「设备详情」：要 → 回本机信息（Report.java）   // 电脑（已配对）发来：群星中台地址 + 口令 + 这台设备在中台里的 id → 写进面板设置，免手填
+
+    static volatile LinkService inst;
+    static volatile LinkManager lm;
+    static volatile ChatStore chat;
+    static volatile Shine shine;
+    static volatile String status = "未启动";
+    static final List<String> LOG = new ArrayList<String>();
+    static volatile Runnable uiListener, chatListener;
+    static final Map<String, String> BATTERY_OF = Collections.synchronizedMap(new HashMap<String, String>());
+    // 电脑命令：设备 id → 电脑发来的命令列表（JSON 字符串 {key:{name,command}}）
+    static final Map<String, String> CMDS = Collections.synchronizedMap(new HashMap<String, String>());
+    private static final java.util.Set<String> CMD_ASKED = Collections.synchronizedSet(new java.util.HashSet<String>());
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private WifiManager.MulticastLock mlock;
+    private ClipboardManager clip;
+    private static volatile String lastRemoteClip, lastSentClip;
+    private ConnectivityManager.NetworkCallback netCb;
+    private int batLevel = -1;
+    private boolean batCharging;
+    private MediaPlayer ring;
+    private int savedAlarmVol = -1;
+
+    public static void start(Context c, String action, String id) {
+        Intent i = new Intent(c, LinkService.class);
+        if (action != null) i.setAction(action);
+        if (id != null) i.putExtra("id", id);
+        if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i); else c.startService(i);
+    }
+
+    static SharedPreferences prefs(Context c) { return c.getSharedPreferences("link", MODE_PRIVATE); }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        inst = this;
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel(CH_SVC, "后台连接", NotificationManager.IMPORTANCE_MIN));
+        nm.createNotificationChannel(new NotificationChannel(CH_PAIR, "配对请求", NotificationManager.IMPORTANCE_HIGH));
+        nm.createNotificationChannel(new NotificationChannel(CH_MSG, "Ping 和消息", NotificationManager.IMPORTANCE_HIGH));
+        nm.createNotificationChannel(new NotificationChannel(CH_FIND, "找手机", NotificationManager.IMPORTANCE_HIGH));
+        nm.createNotificationChannel(new NotificationChannel(CH_FILE, "收到的文件", NotificationManager.IMPORTANCE_DEFAULT));
+        Notification n = new Notification.Builder(this, CH_SVC).setSmallIcon(statIcon(this))
+                .setContentTitle("群星链接").setContentText("正在连接附近的星").setOngoing(true)
+                .setContentIntent(openApp()).build();
+        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        else startForeground(1, n);
+
+        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+        if (wm != null) { mlock = wm.createMulticastLock("starry-link"); mlock.setReferenceCounted(false); mlock.acquire(); }
+
+        clip = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        clip.addPrimaryClipChangedListener(new ClipboardManager.OnPrimaryClipChangedListener() {
+            public void onPrimaryClipChanged() { onLocalClip(); }
+        });
+
+        ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+        netCb = new ConnectivityManager.NetworkCallback() {
+            public void onAvailable(Network network) {
+                main.postDelayed(new Runnable() { public void run() { LinkManager l = lm; if (l != null) l.announce(); } }, 1500);
+            }
+        };
+        try { cm.registerDefaultNetworkCallback(netCb); } catch (Exception ignored) {}
+
+        registerReceiver(batteryRx, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        chat = new ChatStore(new File(getFilesDir(), "chat.jsonl"));
+        shine = new Shine(this);
+        shine.start();
+        new Thread(new Runnable() { public void run() { boot(); } }, "starry-boot").start();
+    }
+
+    private void boot() {
+        // 通知同步：有些系统（ColorOS 平板）授权了也不主动绑定，开服务时请求系统重新绑一次
+        try { if (NotifListener.enabled(this) && NotifListener.inst == null)
+            android.service.notification.NotificationListenerService.requestRebind(new android.content.ComponentName(this, NotifListener.class)); } catch (Exception e) { log("请求绑定通知服务失败：" + e.getMessage()); }
+        try {
+            File dir = new File(getFilesDir(), "link");
+            String name = prefs(this).getString("name", null);
+            if (name == null || name.trim().isEmpty()) {
+                name = Settings.Global.getString(getContentResolver(), "device_name");
+                if (name == null) name = Build.MODEL;
+                name = "群星·" + name;   // 和同一台设备上的 KDE Connect 区分开
+            }
+            String type = getResources().getConfiguration().smallestScreenWidthDp >= 600 ? "tablet" : "phone";
+            Identity me = Identity.loadOrCreate(new File(dir, "id"), name, type);
+            if (!name.equals(me.name)) { me.name = name; me.save(new File(dir, "id")); }
+            List<String> caps = Arrays.asList(Packet.PING, Packet.CLIPBOARD, Packet.CLIPBOARD_CONNECT, SHARE, FIND, BATTERY,
+                    CHAT, ACK, LinkManager.PRESENCE, HUBCFG, REPORT_REQ,
+                    NotifListener.NOTIF, NotifListener.NREPLY, NotifListener.NREQ, RUNCMD, RUNREQ);
+            LinkManager l = new LinkManager(me, new TrustStore(new File(dir, "trusted")), this, caps, caps);
+            for (String h : prefs(this).getString("unicast", "").split("[,\\s]+")) if (!h.trim().isEmpty()) l.addUnicastTarget(h.trim());
+            l.start();
+            lm = l;
+            status = "运行中 · TCP " + l.tcpPort + " · " + me.name;
+            log("我是 " + me.name + "（" + me.deviceId + "）");
+        } catch (Exception e) {
+            status = "启动失败：" + e;
+            log("启动失败：" + e);
+        }
+        notifyUi();
+    }
+
+    @Override
+    public int onStartCommand(final Intent intent, int flags, int startId) {
+        if (intent != null && intent.getAction() != null) {
+            final String a = intent.getAction(), id = intent.getStringExtra("id");
+            if (A_STOPRING.equals(a)) { stopRing(); return START_STICKY; }
+            if (A_BLE.equals(a)) {   // 蓝牙模块开关 / 权限刚给 / 改了名字 → 重启蓝牙
+                if (intent.hasExtra("on")) prefs(this).edit().putBoolean("ble", intent.getBooleanExtra("on", true)).apply();
+                Shine sh = shine;
+                if (sh != null) sh.restart();
+                return START_STICKY;
+            }
+            if (A_CONFIG.equals(a)) {   // adb 调试用：--es name … --es unicast …
+                SharedPreferences.Editor e = prefs(this).edit();
+                if (intent.hasExtra("name")) e.putString("name", intent.getStringExtra("name"));
+                if (intent.hasExtra("unicast")) e.putString("unicast", intent.getStringExtra("unicast"));
+                e.apply();
+                log("设置已保存，重启服务后生效");
+                return START_STICKY;
+            }
+            final LinkManager l = lm;
+            if (l != null) {
+                new Thread(new Runnable() { public void run() {
+                    LinkManager.Device d = id == null ? null : l.device(id);
+                    if (A_ACCEPT.equals(a)) { l.acceptPair(id); cancel(id); }
+                    else if (A_REJECT.equals(a)) { l.rejectOrUnpair(id); cancel(id); }
+                    else if (A_PAIR.equals(a)) l.requestPair(id);
+                    else if (A_UNPAIR.equals(a)) l.rejectOrUnpair(id);
+                    else if (A_PING.equals(a) && d != null)
+                        log("Ping " + d.name + "：" + (d.send(new Packet(Packet.PING).set("message", "来自 " + l.identity().name + " 的 Ping")) ? "已发送" : "没发出去"));
+                    else if (A_RING.equals(a) && d != null)
+                        log("让 " + d.name + " 响铃：" + (d.send(new Packet(FIND)) ? "已发送" : "没发出去"));
+                    else if (A_SENDCLIP.equals(a)) {
+                        String t = intent.getStringExtra("text");
+                        if (t != null) sendLocalClip(t, "手动");
+                    } else if (A_CHAT.equals(a)) {
+                        String t = intent.getStringExtra("text");
+                        if (t != null) sendChat(t);
+                    } else if (A_SENDFILE.equals(a) && d != null) {   // adb 调试：--es path <App 自己目录里的文件>
+                        String path = intent.getStringExtra("path");
+                        if (path != null) shareUris(LinkService.this, id, java.util.Collections.singletonList(Uri.fromFile(new File(path))));
+                    } else if (A_ANNOUNCE.equals(a)) { l.announce(); log("已广播"); }
+                } }).start();
+            }
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        LinkManager l = lm;
+        lm = null;
+        if (l != null) l.stop();
+        if (mlock != null) mlock.release();
+        try { unregisterReceiver(batteryRx); } catch (Exception ignored) {}
+        try { getSystemService(ConnectivityManager.class).unregisterNetworkCallback(netCb); } catch (Exception ignored) {}
+        stopRing();
+        Shine sh = shine;
+        shine = null;
+        if (sh != null) sh.stop();
+        status = "已停止";
+        inst = null;
+        notifyUi();
+        super.onDestroy();
+    }
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+
+    // ---------- LinkManager.Host ----------
+
+    public void log(String msg) {
+        Log.i(TAG, msg);
+        synchronized (LOG) {
+            LOG.add(new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()) + "  " + msg);
+            while (LOG.size() > 150) LOG.remove(0);
+        }
+        notifyUi();
+    }
+
+    public void onDevicesChanged() {
+        // 刚连上的电脑：要一次它的命令列表；断开的从「已要过」里去掉，下次连上再要
+        LinkManager l = lm;
+        if (l != null) for (final LinkManager.Device d : l.devices()) {
+            if (!d.isConnected()) { CMD_ASKED.remove(d.id); continue; }
+            if (d.isPaired() && d.supports(RUNREQ) && CMD_ASKED.add(d.id))
+                NotifListener.IO.execute(new Runnable() { public void run() { d.send(new Packet(RUNREQ).set("requestCommandList", true)); } });
+        }
+        notifyUi();
+    }
+
+    // 手机上点了某条电脑命令
+    static void runCommand(String devId, final String key) {
+        LinkManager l = lm; if (l == null) return;
+        final LinkManager.Device d = l.device(devId); if (d == null) return;
+        NotifListener.IO.execute(new Runnable() { public void run() {
+            boolean ok = d.send(new Packet(RUNREQ).set("key", key));
+            LinkService s = inst; if (s != null) s.log((ok ? "让 " : "发不出去：") + d.name + " 执行命令 " + key);
+        } });
+    }
+
+    public void onPairRequest(LinkManager.Device d, String key) {
+        Notification n = new Notification.Builder(this, CH_PAIR).setSmallIcon(statIcon(this))
+                .setContentTitle(d.name + " 请求配对")
+                .setContentText("验证码 " + key + "（和对方屏幕上的一致再接受）")
+                .setContentIntent(openApp())
+                .addAction(new Notification.Action.Builder(null, "接受", svc(A_ACCEPT, d.id, 1)).build())
+                .addAction(new Notification.Action.Builder(null, "拒绝", svc(A_REJECT, d.id, 2)).build())
+                .setAutoCancel(true).build();
+        getSystemService(NotificationManager.class).notify(notifId(d.id), n);
+        log(d.name + " 请求配对，验证码 " + key);
+    }
+
+    /** 连上 / 刚配对：告诉它我的电量；补发没送到的聊天 */
+    public void onPaired(LinkManager.Device d) {
+        if (d.supports(BATTERY) && batLevel >= 0) d.send(batteryPacket());
+        ChatStore cs = chat;
+        if (cs != null) {
+            for (ChatStore.Msg m : cs.pendingFor(d.id)) {
+                if (!d.supports(CHAT)) { cs.acked(m.id, d.id); continue; }   // 对方不是群星（比如 KDE），不用等它
+                d.send(chatPacket(m));
+            }
+        }
+        notifyUi();
+    }
+
+    public void onPacket(final LinkManager.Device d, final Packet p) {
+        if (Packet.PING.equals(p.type)) {
+            String msg = p.getString("message", "Ping！");
+            notifyMsg(notifId(d.id) + 1, d.name, msg, null);
+            log("收到 " + d.name + " 的 Ping：" + msg);
+        } else if (Packet.CLIPBOARD.equals(p.type) || Packet.CLIPBOARD_CONNECT.equals(p.type)) {
+            final String text = p.getString("content", "");
+            if (text.isEmpty()) return;
+            // clipboard.connect 是"连上时对方当前的剪贴板"：每次重连都会来一遍，直接写会盖掉本机后来复制的内容 → 不处理
+            if (Packet.CLIPBOARD_CONNECT.equals(p.type)) return;
+            writeClip(text, "剪贴板 ← " + d.name);
+        } else if (SHARE.equals(p.type)) {
+            if (p.payloadSize >= 0) {
+                new Thread(new Runnable() { public void run() { receiveFile(d, p); } }, "starry-recv").start();
+            } else if (p.has("text")) {
+                String t = p.getString("text", "");
+                writeClip(t, "文字 ← " + d.name);
+                notifyMsg(notifId(d.id) + 2, d.name + " 发来文字（已复制）", t, null);
+            } else if (p.has("url")) {
+                String u = p.getString("url", "");
+                Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                notifyMsg(notifId(d.id) + 3, d.name + " 发来链接", u,
+                        PendingIntent.getActivity(this, (u.hashCode() & 0xFFFF), view, PendingIntent.FLAG_IMMUTABLE));
+                log("链接 ← " + d.name + "：" + u);
+            }
+        } else if (FIND.equals(p.type)) {
+            startRing(d.name);
+        } else if (BATTERY.equals(p.type)) {
+            long lv = p.getLong("currentCharge", -1);
+            if (lv >= 0) BATTERY_OF.put(d.id, lv + "%" + (p.getBool("isCharging", false) ? " ⚡" : ""));
+            notifyUi();
+        } else if (CHAT.equals(p.type)) {
+            String id = p.getString("msgId", "");
+            d.send(new Packet(ACK).set("id", id));
+            ChatStore cs = chat;
+            if (cs != null && cs.addIncoming(id, d.id, p.getString("fromName", d.name), p.getString("text", ""), p.getLong("ts", System.currentTimeMillis())) != null) {
+                if (chatListener == null) notifyMsg(notifId(d.id) + 4, "群星聊天 · " + d.name, p.getString("text", ""),
+                        PendingIntent.getActivity(this, 7, new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE));
+                notifyChat();
+            }
+        } else if (REPORT_REQ.equals(p.type)) {
+            final String rid = p.getString("rid", "");
+            new Thread(new Runnable() { public void run() {
+                Packet r = new Packet(REPORT).set("rid", rid).set("ts", System.currentTimeMillis());
+                try { r.set("sections", Report.build(LinkService.this)); } catch (Exception e) { r.set("error", String.valueOf(e)); }
+                d.send(r);
+            } }, "starry-report").start();
+        } else if (HUBCFG.equals(p.type)) {
+            String hubs = p.getString("hubs", ""), key = p.getString("key", ""), hid = p.getString("id", "");
+            if (hubs.isEmpty() || key.isEmpty()) return;
+            SharedPreferences hp = getSharedPreferences("hub", MODE_PRIVATE);
+            boolean changed = !hubs.equals(hp.getString("hub", "")) || !key.equals(hp.getString("secret", "")) || (!hid.isEmpty() && !hid.equals(hp.getString("id", "")));
+            if (!changed) return;
+            SharedPreferences.Editor e = hp.edit().putString("hub", hubs).putString("secret", key);
+            if (!hid.isEmpty()) e.putString("id", hid);
+            else if (hp.getString("id", "").isEmpty()) e.putString("id", Build.MODEL.toLowerCase().replace(' ', '-'));
+            e.apply();
+            sendBroadcast(new Intent("com.starry.link.HUBCFG").setPackage(getPackageName()));
+            log("从 " + d.name + " 收到群星面板地址，已自动设置");
+        } else if (NotifListener.NREPLY.equals(p.type)) {
+            String err = NotifListener.reply(p.getString("requestReplyId", ""), p.getString("message", ""));
+            log(err == null ? "已替 " + d.name + " 回复通知" : err);
+        } else if (NotifListener.NREQ.equals(p.type)) {
+            if (p.has("cancel")) NotifListener.dismiss(p.getString("cancel", ""));
+            if (p.getBool("request", false)) NotifListener.sendAllTo(d);
+        } else if (RUNCMD.equals(p.type)) {
+            if (p.has("commandList")) { CMDS.put(d.id, p.getString("commandList", "{}")); notifyUi(); }
+        } else if (ACK.equals(p.type)) {
+            ChatStore cs = chat;
+            if (cs != null) { cs.acked(p.getString("id", ""), d.id); notifyChat(); }
+        } else {
+            log("收到 " + d.name + " 的 " + p.type);
+        }
+    }
+
+    // ---------- 剪贴板 ----------
+
+    private void writeClip(final String text, final String logMsg) {
+        lastRemoteClip = text;
+        main.post(new Runnable() { public void run() {
+            try { clip.setPrimaryClip(ClipData.newPlainText("群星", text)); log(logMsg + "：" + preview(text)); }
+            catch (Exception e) { log("写剪贴板失败：" + e.getMessage()); }
+        } });
+    }
+
+    private void onLocalClip() {
+        String text = null;
+        try {
+            ClipData cd = clip.getPrimaryClip();
+            if (cd != null && cd.getItemCount() > 0 && cd.getItemAt(0).getText() != null) text = cd.getItemAt(0).getText().toString();
+        } catch (Exception e) { return; }   // 后台读会被拒：交给 starry_clip 拉起读取窗
+        if (text != null) sendLocalClip(text, "监听");
+    }
+
+    /** 本机复制的内容 → 所有在线的已配对设备（去掉"刚从别处收到的"和"刚发过的"） */
+    static void sendLocalClip(final String text, final String src) {
+        if (text == null || text.isEmpty() || text.equals(lastRemoteClip) || text.equals(lastSentClip)) return;
+        lastSentClip = text;
+        new Thread(new Runnable() { public void run() {
+            LinkManager l = lm;
+            LinkService s = inst;
+            if (l == null) return;
+            int n = 0;
+            for (LinkManager.Device d : l.devices())
+                if (d.isPaired() && d.isConnected() && d.supports(Packet.CLIPBOARD) && d.send(new Packet(Packet.CLIPBOARD).set("content", text))) n++;
+            if (s != null && n > 0) s.log("剪贴板 → " + n + " 台（" + src + "）：" + preview(text));
+        } }).start();
+    }
+
+    // ---------- 文件 / 文字 / 链接 ----------
+
+    private void receiveFile(LinkManager.Device d, Packet p) {
+        String name = p.getString("filename", "file").replaceAll("[\\\\/:*?\"<>|]", "_");
+        ContentResolver cr = getContentResolver();
+        Uri uri = null;
+        try {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/群星");
+            v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            OutputStream out = cr.openOutputStream(uri);
+            final int nid = notifId(d.id) + 5 + (name.hashCode() & 0xFF) * 8;
+            final String dn = d.name, fn = name;
+            log("开始接收 " + name + "（" + human(p.payloadSize) + "）← " + d.name);
+            long t0 = System.currentTimeMillis();
+            long n = Payloads.receive(lm, d, p, out, new Payloads.Progress() {
+                public void update(long done, long total) { progressNotif(nid, "接收 " + fn + " ← " + dn, done, total); }
+            });
+            out.close();
+            v.clear();
+            v.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            cr.update(uri, v, null, null);
+            long ms = Math.max(1, System.currentTimeMillis() - t0);
+            log("收到 " + name + "（" + human(n) + "，" + human(n * 1000 / ms) + "/s）→ 下载/群星");
+            Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, cr.getType(uri))
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            Notification nn = new Notification.Builder(this, CH_FILE).setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("收到 " + name).setContentText("来自 " + d.name + " · 在 下载/群星")
+                    .setContentIntent(PendingIntent.getActivity(this, nid, view, PendingIntent.FLAG_IMMUTABLE))
+                    .setAutoCancel(true).build();
+            getSystemService(NotificationManager.class).notify(nid, nn);
+        } catch (Exception e) {
+            log("接收 " + name + " 失败：" + e.getMessage());
+            if (uri != null) try { cr.delete(uri, null, null); } catch (Exception ignored) {}
+        }
+    }
+
+    static void shareText(final String id, final String text) {
+        new Thread(new Runnable() { public void run() {
+            LinkManager l = lm;
+            LinkService s = inst;
+            if (l == null || s == null) return;
+            LinkManager.Device d = l.device(id);
+            if (d == null) return;
+            boolean url = text.matches("(?s)^\\s*https?://\\S+\\s*$");
+            Packet p = new Packet(SHARE).set(url ? "url" : "text", text.trim());
+            s.log((url ? "链接" : "文字") + " → " + d.name + "：" + (d.send(p) ? "已发送" : "没发出去"));
+        } }).start();
+    }
+
+    static void shareUris(final Context c, final String id, final List<Uri> uris) {
+        new Thread(new Runnable() { public void run() {
+            LinkManager l = lm;
+            LinkService s = inst;
+            if (l == null || s == null) return;
+            LinkManager.Device d = l.device(id);
+            if (d == null) return;
+            ContentResolver cr = c.getContentResolver();
+            long total = 0;
+            List<String> names = new ArrayList<String>();
+            List<Long> sizes = new ArrayList<Long>();
+            for (Uri u : uris) {
+                String name = "file"; long size = -1;
+                if ("file".equals(u.getScheme())) {
+                    File f = new File(u.getPath());
+                    names.add(f.getName()); sizes.add(f.length()); total += f.length();
+                    continue;
+                }
+                Cursor cur = null;
+                try {
+                    cur = cr.query(u, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null);
+                    if (cur != null && cur.moveToFirst()) { name = cur.getString(0); size = cur.isNull(1) ? -1 : cur.getLong(1); }
+                } catch (Exception ignored) {} finally { if (cur != null) cur.close(); }
+                names.add(name); sizes.add(size); if (size > 0) total += size;
+            }
+            for (int k = 0; k < uris.size(); k++) {
+                final String name = names.get(k);
+                long size = sizes.get(k);
+                try {
+                    InputStream in = cr.openInputStream(uris.get(k));
+                    Packet p = new Packet(SHARE).set("filename", name).set("numberOfFiles", uris.size()).set("totalPayloadSize", total)
+                            .set("lastModified", System.currentTimeMillis()).set("open", false);
+                    final int nid = 50000 + (name.hashCode() & 0xFFF);
+                    final String dn = d.name;
+                    long t0 = System.currentTimeMillis();
+                    boolean ok = Payloads.send(l, d, p, in, size, new Payloads.Progress() {
+                        public void update(long done, long t) { s.progressNotif(nid, "发送 " + name + " → " + dn, done, t); }
+                    });
+                    long ms = Math.max(1, System.currentTimeMillis() - t0);
+                    s.getSystemService(NotificationManager.class).cancel(nid);
+                    s.log("发送 " + name + " → " + d.name + "：" + (ok ? "完成（" + human(size) + "，" + human(size * 1000 / ms) + "/s）" : "失败"));
+                } catch (Exception e) {
+                    s.log("发送 " + name + " 失败：" + e.getMessage());
+                }
+            }
+        } }).start();
+    }
+
+    private void progressNotif(int id, String title, long done, long total) {
+        int pct = total > 0 ? (int) (done * 100 / total) : 0;
+        Notification n = new Notification.Builder(this, CH_FILE).setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle(title).setContentText(human(done) + " / " + human(total))
+                .setProgress(100, pct, total <= 0).setOngoing(done < total).setOnlyAlertOnce(true).build();
+        getSystemService(NotificationManager.class).notify(id, n);
+    }
+
+    // ---------- 找手机 ----------
+
+    private void startRing(String from) {
+        log(from + " 在找这台设备，响铃");
+        main.post(new Runnable() { public void run() {
+            try {
+                stopRingInternal();
+                AudioManager am = getSystemService(AudioManager.class);
+                savedAlarmVol = am.getStreamVolume(AudioManager.STREAM_ALARM);
+                am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0);
+                Uri u = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                if (u == null) u = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+                ring = new MediaPlayer();
+                ring.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+                ring.setDataSource(LinkService.this, u);
+                ring.setLooping(true);
+                ring.prepare();
+                ring.start();
+                main.postDelayed(new Runnable() { public void run() { stopRingInternal(); } }, 60000);
+            } catch (Exception e) { log("响铃失败：" + e.getMessage()); }
+        } });
+        Intent full = new Intent(this, FindPhoneActivity.class).putExtra("from", from)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent pi = PendingIntent.getActivity(this, 9, full, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification n = new Notification.Builder(this, CH_FIND).setSmallIcon(statIcon(this))
+                .setContentTitle("✨ " + from + " 在找这台设备").setContentText("点这里或点「找到了」停止响铃")
+                .setCategory(Notification.CATEGORY_ALARM).setFullScreenIntent(pi, true).setContentIntent(pi)
+                .addAction(new Notification.Action.Builder(null, "找到了", svc(A_STOPRING, "x", 3)).build())
+                .setOngoing(true).build();
+        getSystemService(NotificationManager.class).notify(42, n);
+    }
+
+    static void stopRing() {
+        final LinkService s = inst;
+        if (s == null) return;
+        s.main.post(new Runnable() { public void run() { s.stopRingInternal(); } });
+    }
+
+    private void stopRingInternal() {
+        if (ring != null) { try { ring.stop(); ring.release(); } catch (Exception ignored) {} ring = null; }
+        if (savedAlarmVol >= 0) {
+            try { getSystemService(AudioManager.class).setStreamVolume(AudioManager.STREAM_ALARM, savedAlarmVol, 0); } catch (Exception ignored) {}
+            savedAlarmVol = -1;
+        }
+        getSystemService(NotificationManager.class).cancel(42);
+    }
+
+    // ---------- 电量 ----------
+
+    private final BroadcastReceiver batteryRx = new BroadcastReceiver() {
+        public void onReceive(Context c, Intent i) {
+            int level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+            int st = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+            int pct = level < 0 ? -1 : level * 100 / Math.max(1, scale);
+            boolean ch = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL;
+            if (pct == batLevel && ch == batCharging) return;
+            batLevel = pct; batCharging = ch;
+            final Packet p = batteryPacket();
+            new Thread(new Runnable() { public void run() {
+                LinkManager l = lm;
+                if (l != null) for (LinkManager.Device d : l.devices())
+                    if (d.isPaired() && d.isConnected() && d.supports(BATTERY)) d.send(p);
+            } }).start();
+        }
+    };
+
+    private Packet batteryPacket() {
+        return new Packet(BATTERY).set("currentCharge", batLevel).set("isCharging", batCharging)
+                .set("thresholdEvent", batLevel >= 0 && batLevel <= 15 && !batCharging ? 1 : 0);
+    }
+
+    // ---------- 群星聊天 ----------
+
+    static Packet chatPacket(ChatStore.Msg m) {
+        return new Packet(CHAT).set("msgId", m.id).set("text", m.text).set("ts", m.ts).set("fromName", m.fromName);
+    }
+
+    static void sendChat(final String text) {
+        new Thread(new Runnable() { public void run() {
+            LinkManager l = lm;
+            ChatStore cs = chat;
+            LinkService s = inst;
+            if (l == null || cs == null) return;
+            List<String> to = new ArrayList<String>();
+            for (LinkManager.Device d : l.devices()) if (d.isPaired() && (!d.isConnected() || d.supports(CHAT))) to.add(d.id);
+            ChatStore.Msg m = cs.addOutgoing(l.identity().deviceId, l.identity().name, text, to);
+            int n = 0;
+            for (LinkManager.Device d : l.devices())
+                if (d.isPaired() && d.isConnected() && d.supports(CHAT) && d.send(chatPacket(m))) n++;
+            if (s != null) { s.log("聊天 → " + n + " 台在线（其余上线后补发）：" + preview(text)); s.notifyChat(); }
+        } }).start();
+    }
+
+    private void notifyChat() { Runnable r = chatListener; if (r != null) main.post(r); }
+
+    // ---------- 小工具 ----------
+
+    private void notifyMsg(int id, String title, String text, PendingIntent pi) {
+        Notification.Builder b = new Notification.Builder(this, CH_MSG).setSmallIcon(statIcon(this))
+                .setContentTitle(title).setContentText(text).setStyle(new Notification.BigTextStyle().bigText(text)).setAutoCancel(true);
+        if (pi != null) b.setContentIntent(pi);
+        getSystemService(NotificationManager.class).notify(id, b.build());
+    }
+
+    static String human(long b) {
+        if (b < 0) return "?";
+        if (b < 1024) return b + " B";
+        if (b < 1024 * 1024) return String.format(Locale.US, "%.1f KB", b / 1024.0);
+        if (b < 1024L * 1024 * 1024) return String.format(Locale.US, "%.1f MB", b / 1048576.0);
+        return String.format(Locale.US, "%.2f GB", b / 1073741824.0);
+    }
+
+    private static String preview(String s) { s = s.replace('\n', ' '); return s.length() > 30 ? s.substring(0, 30) + "…" : s; }
+
+    private static int notifId(String id) { return 1000 + (id.hashCode() & 0xFFFF) * 2; }
+
+    private void cancel(String id) { getSystemService(NotificationManager.class).cancel(notifId(id)); }
+
+    private PendingIntent svc(String action, String id, int req) {
+        Intent i = new Intent(this, LinkService.class).setAction(action).putExtra("id", id);
+        return PendingIntent.getService(this, req * 100000 + (id.hashCode() & 0xFFFF), i,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    private PendingIntent openApp() {
+        return PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    private void notifyUi() { Runnable r = uiListener; if (r != null) main.post(r); }
+
+    void uiChanged() { notifyUi(); }
+
+    /** 蓝牙看到一颗新星 → 链接内核广播一次（多半回到了同一个局域网，马上连上） */
+    void bleSaw(Shine.Peer p) {
+        log("蓝牙发现 " + p.name + "（" + Shine.typeLabel(p.type) + "，" + p.rssi + " dBm）");
+        final LinkManager l = lm;
+        if (l != null) new Thread(new Runnable() { public void run() { l.announce(); } }).start();
+    }
+}
