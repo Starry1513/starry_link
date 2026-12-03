@@ -286,6 +286,16 @@ public class MainActivity extends Activity {
             nc.addView(nb);
             devList.addView(nc);
         }
+        if (!Ctl.on()) {   // 星链控制（无障碍）还没开
+            LinearLayout cc = ui.card();
+            cc.addView(ui.bold("星链控制还没打开", 15, Ui.TEXT));
+            cc.addView(ui.text("打开后，你的群星电脑（和 Claude）能读这台设备屏幕上的文字、按文字点按钮、输入、返回。只接受已配对的群星电脑和 adb。", 12.5f, Ui.SUB));
+            LinearLayout cb = ui.row(8); cb.setPadding(0, ui.dp(10), 0, 0);
+            ui.add(cb, ui.pill("去无障碍里打开", 1, new View.OnClickListener() { public void onClick(View v) {
+                try { startActivity(new android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)); } catch (Exception ignored) {} } }));
+            cc.addView(cb);
+            devList.addView(cc);
+        }
         for (LinkManager.Device d : ds) devList.addView(deviceCard(d));
         if (ds.isEmpty()) {
             LinearLayout c = ui.card();

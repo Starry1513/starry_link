@@ -159,7 +159,7 @@ public class LinkService extends Service implements LinkManager.Host {
             if (!name.equals(me.name)) { me.name = name; me.save(new File(dir, "id")); }
             List<String> caps = Arrays.asList(Packet.PING, Packet.CLIPBOARD, Packet.CLIPBOARD_CONNECT, SHARE, FIND, BATTERY,
                     CHAT, ACK, LinkManager.PRESENCE, HUBCFG, REPORT_REQ,
-                    NotifListener.NOTIF, NotifListener.NREPLY, NotifListener.NREQ, RUNCMD, RUNREQ, Usage.REQ);
+                    NotifListener.NOTIF, NotifListener.NREPLY, NotifListener.NREQ, RUNCMD, RUNREQ, Usage.REQ, Ctl.REQ);
             LinkManager l = new LinkManager(me, new TrustStore(new File(dir, "trusted")), this, caps, caps);
             for (String h : prefs(this).getString("unicast", "").split("[,\\s]+")) if (!h.trim().isEmpty()) l.addUnicastTarget(h.trim());
             l.start();
@@ -344,6 +344,16 @@ public class LinkService extends Service implements LinkManager.Host {
                 try { r.set("sections", Report.build(LinkService.this)); } catch (Exception e) { r.set("error", String.valueOf(e)); }
                 d.send(r);
             } }, "starry-report").start();
+        } else if (Ctl.REQ.equals(p.type)) {   // 星链控制：已配对的群星电脑要读屏幕 / 点 / 输入（不用 adb）
+            final String rid = p.getString("rid", ""), op = p.getString("op", "");
+            final Object args = p.body.get("args");
+            new Thread(new Runnable() { public void run() {
+                @SuppressWarnings("unchecked") java.util.Map<String, Object> a = args instanceof java.util.Map ? (java.util.Map<String, Object>) args : new java.util.LinkedHashMap<String, Object>();
+                java.util.Map<String, Object> r = Ctl.run(op, a);
+                Packet out = new Packet(Ctl.RES).set("rid", rid);
+                for (java.util.Map.Entry<String, Object> e : r.entrySet()) out.set(e.getKey(), e.getValue());
+                d.send(out);
+            } }, "starry-ctl-sl").start();
         } else if (Usage.REQ.equals(p.type)) {   // 电脑要使用记录（群星学习：电脑没开的那段时间手机在干啥）
             final String rid = p.getString("rid", ""); final long since = p.getLong("since", 0);
             new Thread(new Runnable() { public void run() {
