@@ -62,6 +62,7 @@ public class Ctl extends AccessibilityService {
     @Override protected void onServiceConnected() {
         inst = this;
         new Thread(new Runnable() { public void run() { serve(); } }, "starry-ctl").start();
+        new Thread(new Runnable() { public void run() { acceptVd(); } }, "starry-vd-up").start();
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent e) { }
     @Override public void onInterrupt() { }
@@ -104,7 +105,103 @@ public class Ctl extends AccessibilityService {
         return r;
     }
 
+    // ---------- 后台屏（Vd 守护进程建的虚拟屏） ----------
+    private static final ThreadLocal<Integer> DISP = new ThreadLocal<Integer>();
+    private int disp() { Integer d = DISP.get(); return d == null ? -1 : d; }
+
+    // 后台屏守护进程（root）主动连过来的那条连接；SELinux 不让 App 去连 root 的套接字，只能反过来
+    private static final Object VD_LOCK = new Object();
+    private static LocalSocket vdSock; private static BufferedReader vdIn; private static OutputStream vdOut;
+    private static volatile int vdDisplay = -1;
+    private void acceptVd() {
+        LocalServerSocket ss;
+        try { ss = new LocalServerSocket(Vd.UP); } catch (Exception e) { return; }
+        while (inst == this) {
+            try {
+                LocalSocket s = ss.accept();
+                int uid = s.getPeerCredentials().getUid();
+                if (uid != 0 && uid != 1000) { s.close(); continue; }
+                BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                String hello = in.readLine();
+                if (hello == null || !hello.startsWith("HELLO ")) { s.close(); continue; }
+                synchronized (VD_LOCK) { try { if (vdSock != null) vdSock.close(); } catch (Exception e) { } vdSock = s; vdIn = in; vdOut = s.getOutputStream(); vdDisplay = Integer.parseInt(hello.substring(6).trim()); }
+            } catch (Exception e) { if (inst != this) break; }
+        }
+        try { ss.close(); } catch (Exception e) { }
+    }
+    /** 和后台屏守护进程说一句话 */
+    static Map<String, Object> vdCall(Map<String, Object> q) throws Exception {
+        synchronized (VD_LOCK) {
+            if (vdSock == null) throw new IllegalStateException("后台屏没起来");
+            try {
+                vdSock.setSoTimeout(15000);
+                vdOut.write((Json.stringify(q) + "\n").getBytes(StandardCharsets.UTF_8)); vdOut.flush();
+                String line = vdIn.readLine();
+                if (line == null) throw new java.io.IOException("断了");
+                return Json.parseObject(line);
+            } catch (java.io.IOException e) {
+                try { vdSock.close(); } catch (Exception x) { } vdSock = null; vdDisplay = -1;
+                throw new IllegalStateException("后台屏没起来（连接断了）");
+            }
+        }
+    }
+    private Object vd(String op, Map<String, Object> a) throws Exception {
+        Map<String, Object> q = new LinkedHashMap<String, Object>(a); q.put("op", op);
+        Map<String, Object> r = vdCall(q);
+        if (!Json.asBool(r.get("ok"), false)) throw new IllegalStateException(Json.asString(r.get("error"), "后台屏出错"));
+        return r.get("result");
+    }
+    /** 确保后台屏开着（没开就用 root 起守护进程），返回 displayId */
+    private int vdEnsure() throws Exception {
+        try { Object i = vd("info", new LinkedHashMap<String, Object>()); return (int) Json.asLong(((Map<?, ?>) i).get("display"), -1); } catch (Exception ignored) { }
+        if (Build.VERSION.SDK_INT < 30) throw new IllegalStateException("后台屏要安卓 11 以上");
+        DisplayMetrics dm = new DisplayMetrics();
+        ((android.view.WindowManager) getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
+        int w = Math.min(dm.widthPixels, dm.heightPixels), h = Math.max(dm.widthPixels, dm.heightPixels);
+        String cmd = "CLASSPATH=" + getPackageCodePath() + " nohup app_process /system/bin " + Vd.class.getName() + " " + w + " " + h + " " + dm.densityDpi + " " + android.os.Process.myUid() + " >/data/local/tmp/starry_vd.log 2>&1 &";
+        Process p = Runtime.getRuntime().exec(new String[]{ "su", "-c", cmd });
+        if (!p.waitFor(4, TimeUnit.SECONDS)) { p.destroy(); throw new IllegalStateException("后台屏没起来：群星链接没有 root 授权（在 KernelSU / Magisk 里给「群星」授权，或用电脑 adb 开）"); }
+        for (int i = 0; i < 48; i++) {
+            Thread.sleep(250);
+            try { Object info = vd("info", new LinkedHashMap<String, Object>()); return (int) Json.asLong(((Map<?, ?>) info).get("display"), -1); } catch (Exception ignored) { }
+        }
+        throw new IllegalStateException("后台屏没起来（要 root；日志在 /data/local/tmp/starry_vd.log）");
+    }
+    private Object bg(String op, Map<String, Object> a) throws Exception {
+        if ("bg.stop".equals(op)) { try { return vd("stop", a); } catch (Exception e) { return "后台屏本来就没开"; } }
+        if ("bg.tomain".equals(op)) return vd("tomain", a);
+        int id = vdEnsure();
+        if ("bg.start".equals(op) || "info".equals(op)) return vd("info", a);
+        if ("open".equals(op)) return vd("open", a);
+        if ("shot".equals(op)) return vd("shot", a);
+        if ("key".equals(op)) return vd("key", a);
+        if ("swipe".equals(op)) return vd("swipe", a);
+        DISP.set(id);
+        try {
+            if ("ui".equals(op)) {
+                Map<String, Object> m = ui(Json.asBool(a.get("all"), false));
+                for (int i = 0; i < 8 && ((List<?>) m.get("nodes")).isEmpty(); i++) { Thread.sleep(150); m = ui(Json.asBool(a.get("all"), false)); }   // 刚开的 App 窗口要一会儿才出现
+                Object info = vd("info", new LinkedHashMap<String, Object>()); m.put("pkg", ((Map<?, ?>) info).get("top")); m.put("display", id); if (Build.VERSION.SDK_INT >= 30) { java.util.List<AccessibilityWindowInfo> ws = getWindowsOnAllDisplays().get(id); m.put("windows", ws == null ? 0 : ws.size()); m.put("displays", getWindowsOnAllDisplays().size()); } return m; }
+            if ("tap".equals(op)) {
+                if (a.get("x") != null && a.get("y") != null) return vd("tap", a);
+                AccessibilityNodeInfo t = find(a);
+                if (t == null) throw new IllegalStateException("后台屏上没找到：" + (a.get("text") != null ? a.get("text") : a.get("id") != null ? a.get("id") : a.get("desc")));
+                String label = t.getText() != null ? t.getText().toString() : t.getContentDescription() != null ? t.getContentDescription().toString() : "控件";
+                AccessibilityNodeInfo c = t; while (c != null && !c.isClickable()) c = c.getParent();
+                if (c != null && c.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return "（后台屏）点了「" + label + "」";
+                Rect b = new Rect(); t.getBoundsInScreen(b);
+                Map<String, Object> xy = new LinkedHashMap<String, Object>(); xy.put("x", b.centerX()); xy.put("y", b.centerY());
+                vd("tap", xy); return "（后台屏）按位置点了「" + label + "」";
+            }
+            if ("input".equals(op)) {
+                try { return input(a); } catch (IllegalStateException e) { Map<String, Object> q = new LinkedHashMap<String, Object>(); q.put("value", a.get("value")); return vd("text", q); }
+            }
+        } finally { DISP.remove(); }
+        throw new IllegalArgumentException("后台屏不支持：" + op);
+    }
+
     private Object exec(String op, Map<String, Object> a) throws Exception {
+        if (op.startsWith("bg.") || Json.asBool(a.get("bg"), false)) return bg(op, a);
         if ("info".equals(op)) return info();
         if ("ui".equals(op)) return ui(Json.asBool(a.get("all"), false));
         if ("tap".equals(op)) return tap(a);
@@ -130,6 +227,14 @@ public class Ctl extends AccessibilityService {
     // ---------- 读屏幕 ----------
     private List<AccessibilityNodeInfo> roots() {
         List<AccessibilityNodeInfo> out = new ArrayList<AccessibilityNodeInfo>();
+        int d = disp();
+        if (d >= 0) {   // 只看后台屏上的窗口
+            if (Build.VERSION.SDK_INT >= 30) {
+                List<AccessibilityWindowInfo> ws = getWindowsOnAllDisplays().get(d);
+                if (ws != null) for (AccessibilityWindowInfo w : ws) { AccessibilityNodeInfo r = w.getRoot(); if (r != null) out.add(r); }
+            }
+            return out;
+        }
         try { for (AccessibilityWindowInfo w : getWindows()) { AccessibilityNodeInfo r = w.getRoot(); if (r != null) out.add(r); } } catch (Exception e) { }
         if (out.isEmpty()) { AccessibilityNodeInfo r = getRootInActiveWindow(); if (r != null) out.add(r); }
         return out;
@@ -137,7 +242,7 @@ public class Ctl extends AccessibilityService {
     private Map<String, Object> ui(boolean all) {
         List<Object> nodes = new ArrayList<Object>();
         String pkg = "";
-        AccessibilityNodeInfo act = getRootInActiveWindow();
+        AccessibilityNodeInfo act = disp() >= 0 ? null : getRootInActiveWindow();
         if (act != null && act.getPackageName() != null) pkg = act.getPackageName().toString();
         for (AccessibilityNodeInfo r : roots()) walk(r, nodes, all, 0);
         Map<String, Object> m = new LinkedHashMap<String, Object>();
@@ -146,7 +251,7 @@ public class Ctl extends AccessibilityService {
     }
     private void walk(AccessibilityNodeInfo n, List<Object> out, boolean all, int depth) {
         if (n == null || out.size() >= 600 || depth > 60) return;
-        if (!n.isVisibleToUser()) return;
+        if (!n.isVisibleToUser() && disp() < 0) return;   // 后台屏上的控件系统会标成「看不见」，不能按这个过滤
         String t = n.getText() == null ? "" : n.getText().toString();
         String d = n.getContentDescription() == null ? "" : n.getContentDescription().toString();
         boolean act = n.isClickable() || n.isLongClickable() || n.isEditable() || n.isScrollable() || n.isCheckable();
@@ -183,7 +288,7 @@ public class Ctl extends AccessibilityService {
     }
     private void collect(AccessibilityNodeInfo n, String text, String id, String desc, boolean exact, List<AccessibilityNodeInfo> out, int depth) {
         if (n == null || depth > 60 || out.size() > 50) return;
-        if (n.isVisibleToUser()) {
+        if (n.isVisibleToUser() || disp() >= 0) {
             boolean ok = true;
             if (text != null) ok = match(n.getText(), text, exact) || match(n.getContentDescription(), text, exact);
             if (ok && desc != null) ok = match(n.getContentDescription(), desc, exact);
