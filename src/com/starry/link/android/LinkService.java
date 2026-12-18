@@ -29,10 +29,12 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.Log;
+import android.webkit.MimeTypeMap;
 
 import com.starry.link.core.Identity;
 import com.starry.link.core.LinkManager;
@@ -62,9 +64,9 @@ public class LinkService extends Service implements LinkManager.Host {
     }
 
     static final String TAG = "StarryLink";
-    static final String CH_SVC = "svc", CH_PAIR = "pair", CH_MSG = "msg", CH_FIND = "find", CH_FILE = "file";
+    static final String CH_SVC = "svc", CH_PAIR = "pair", CH_MSG = "msg", CH_CLIP = "clip_banner", CH_FIND = "find", CH_FILE = "file";
     static final String A_ACCEPT = "accept", A_REJECT = "reject", A_PAIR = "pair", A_UNPAIR = "unpair",
-            A_PING = "ping", A_ANNOUNCE = "announce", A_RING = "ring", A_SENDCLIP = "sendclip", A_STOPRING = "stopring",
+            A_PING = "ping", A_ANNOUNCE = "announce", A_RING = "ring", A_SENDCLIP = "sendclip", A_RECOPY = "recopy", A_STOPRING = "stopring",
             A_CONFIG = "config", A_CHAT = "chat", A_SENDFILE = "sendfile", A_BLE = "ble";
     static final String SHARE = "kdeconnect.share.request", FIND = "kdeconnect.findmyphone.request",
             BATTERY = "kdeconnect.battery", CHAT = "starry.chat", ACK = "starry.ack",
@@ -88,6 +90,7 @@ public class LinkService extends Service implements LinkManager.Host {
     private WifiManager.MulticastLock mlock;
     private ClipboardManager clip;
     private static volatile String lastRemoteClip, lastSentClip;
+    private static volatile long lastRemoteClipAt, lastSentClipAt;
     private ConnectivityManager.NetworkCallback netCb;
     private int batLevel = -1;
     private boolean batCharging;
@@ -111,11 +114,15 @@ public class LinkService extends Service implements LinkManager.Host {
         nm.createNotificationChannel(new NotificationChannel(CH_SVC, "后台连接", NotificationManager.IMPORTANCE_MIN));
         nm.createNotificationChannel(new NotificationChannel(CH_PAIR, "配对请求", NotificationManager.IMPORTANCE_HIGH));
         nm.createNotificationChannel(new NotificationChannel(CH_MSG, "Ping 和消息", NotificationManager.IMPORTANCE_HIGH));
+        NotificationChannel clipCh = new NotificationChannel(CH_CLIP, "共享剪贴板悬浮横幅", NotificationManager.IMPORTANCE_HIGH);
+        clipCh.setDescription("电脑复制内容同步到本机时弹出顶部悬浮横幅");
+        clipCh.enableVibration(true);
+        clipCh.setVibrationPattern(new long[]{0, 28});
+        clipCh.setSound(null, null);
+        nm.createNotificationChannel(clipCh);
         nm.createNotificationChannel(new NotificationChannel(CH_FIND, "找手机", NotificationManager.IMPORTANCE_HIGH));
         nm.createNotificationChannel(new NotificationChannel(CH_FILE, "收到的文件", NotificationManager.IMPORTANCE_DEFAULT));
-        Notification n = new Notification.Builder(this, CH_SVC).setSmallIcon(statIcon(this))
-                .setContentTitle("群星链接").setContentText("正在连接附近的星").setOngoing(true)
-                .setContentIntent(openApp()).build();
+        Notification n = buildStatusNotif();
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
         else startForeground(1, n);
 
@@ -130,7 +137,7 @@ public class LinkService extends Service implements LinkManager.Host {
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
         netCb = new ConnectivityManager.NetworkCallback() {
             public void onAvailable(Network network) {
-                main.postDelayed(new Runnable() { public void run() { LinkManager l = lm; if (l != null) l.announce(); } }, 1500);
+                main.postDelayed(new Runnable() { public void run() { keepWifiAdb(); LinkManager l = lm; if (l != null) l.announce(); } }, 1500);
             }
         };
         try { cm.registerDefaultNetworkCallback(netCb); } catch (Exception ignored) {}
@@ -142,11 +149,29 @@ public class LinkService extends Service implements LinkManager.Host {
         new Thread(new Runnable() { public void run() { boot(); } }, "starry-boot").start();
     }
 
+    /** 免 Root 无线 ADB 保活：拥有 WRITE_SECURE_SETTINGS 且启用了永不过期配置时，连上 Wi-Fi 自动把无线调试重新打开 */
+    private void keepWifiAdb() {
+        try {
+            if (checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+            ContentResolver cr = getContentResolver();
+            if (Settings.Global.getInt(cr, "adb_allowed_connection_time", -1) != 0) return;
+            ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+            if (cm == null) return;
+            Network nw = cm.getActiveNetwork();
+            android.net.NetworkCapabilities nc = nw == null ? null : cm.getNetworkCapabilities(nw);
+            if (nc == null || !nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) return;
+            if (Settings.Global.getInt(cr, "adb_wifi_enabled", 0) != 1) {
+                Settings.Global.putInt(cr, "adb_wifi_enabled", 1);
+                log("Wi-Fi 已就绪，免 Root 自动恢复无线调试");
+            }
+        } catch (Exception ignored) {}
+    }
+
     private static volatile boolean healing;
     private void boot() {
-        // 星链控制被系统杀了：开机后和之后每 5 分钟自愈一次
+        // 星链控制被系统杀了：开机后和之后每 5 分钟自愈一次（顺便免 Root 保活无线调试）
         if (!healing) { healing = true;
-        new Thread(new Runnable() { public void run() { while (true) { try { Thread.sleep(15000); Ctl.heal(LinkService.this); Thread.sleep(285000); } catch (Exception e) { return; } } } }, "starry-ctl-heal").start(); }
+        new Thread(new Runnable() { public void run() { while (true) { try { Thread.sleep(15000); Ctl.heal(LinkService.this); keepWifiAdb(); Thread.sleep(285000); } catch (Exception e) { return; } } } }, "starry-ctl-heal").start(); }
         // 通知同步：有些系统（ColorOS 平板）授权了也不主动绑定，开服务时请求系统重新绑一次
         try { if (NotifListener.enabled(this) && NotifListener.inst == null)
             android.service.notification.NotificationListenerService.requestRebind(new android.content.ComponentName(this, NotifListener.class)); } catch (Exception e) { log("请求绑定通知服务失败：" + e.getMessage()); }
@@ -163,7 +188,7 @@ public class LinkService extends Service implements LinkManager.Host {
             if (!name.equals(me.name)) { me.name = name; me.save(new File(dir, "id")); }
             List<String> caps = Arrays.asList(Packet.PING, Packet.CLIPBOARD, Packet.CLIPBOARD_CONNECT, SHARE, FIND, BATTERY,
                     CHAT, ACK, LinkManager.PRESENCE, HUBCFG, REPORT_REQ,
-                    NotifListener.NOTIF, NotifListener.NREPLY, NotifListener.NREQ, RUNCMD, RUNREQ, Usage.REQ, Ctl.REQ);
+                    NotifListener.NOTIF, NotifListener.NREPLY, NotifListener.NREQ, RUNCMD, RUNREQ, Usage.REQ, Ctl.REQ, Photos.REQ);
             LinkManager l = new LinkManager(me, new TrustStore(new File(dir, "trusted")), this, caps, caps);
             for (String h : prefs(this).getString("unicast", "").split("[,\\s]+")) if (!h.trim().isEmpty()) l.addUnicastTarget(h.trim());
             l.start();
@@ -182,6 +207,19 @@ public class LinkService extends Service implements LinkManager.Host {
         if (intent != null && intent.getAction() != null) {
             final String a = intent.getAction(), id = intent.getStringExtra("id");
             if (A_STOPRING.equals(a)) { stopRing(); return START_STICKY; }
+            if (A_RECOPY.equals(a)) {
+                final String t = intent.getStringExtra("text");
+                if (t != null && !t.isEmpty()) {
+                    main.post(new Runnable() { public void run() {
+                        try {
+                            lastRemoteClip = t; lastRemoteClipAt = System.currentTimeMillis();
+                            clip.setPrimaryClip(ClipData.newPlainText("群星", t));
+                            log("横幅重新复制：" + preview(t));
+                        } catch (Exception ignored) {}
+                    } });
+                }
+                return START_STICKY;
+            }
             if (A_BLE.equals(a)) {   // 蓝牙模块开关 / 权限刚给 / 改了名字 → 重启蓝牙
                 if (intent.hasExtra("on")) prefs(this).edit().putBoolean("ble", intent.getBooleanExtra("on", true)).apply();
                 Shine sh = shine;
@@ -263,6 +301,7 @@ public class LinkService extends Service implements LinkManager.Host {
             if (d.isPaired() && d.supports(RUNREQ) && CMD_ASKED.add(d.id))
                 NotifListener.IO.execute(new Runnable() { public void run() { d.send(new Packet(RUNREQ).set("requestCommandList", true)); } });
         }
+        updateStatusNotif();
         notifyUi();
     }
 
@@ -331,6 +370,7 @@ public class LinkService extends Service implements LinkManager.Host {
         } else if (BATTERY.equals(p.type)) {
             long lv = p.getLong("currentCharge", -1);
             if (lv >= 0) BATTERY_OF.put(d.id, lv + "%" + (p.getBool("isCharging", false) ? " ⚡" : ""));
+            updateStatusNotif();
             notifyUi();
         } else if (CHAT.equals(p.type)) {
             String id = p.getString("msgId", "");
@@ -358,6 +398,18 @@ public class LinkService extends Service implements LinkManager.Host {
                 for (java.util.Map.Entry<String, Object> e : r.entrySet()) out.set(e.getKey(), e.getValue());
                 d.send(out);
             } }, "starry-ctl-sl").start();
+        } else if (Photos.REQ.equals(p.type)) {   // 电脑来要照片：list 列出新照片 / get 发一张
+            final String rid = p.getString("rid", ""), op = p.getString("op", "");
+            final long since = p.getLong("since", 0), id = p.getLong("id", 0); final int limit = (int) p.getLong("limit", 300); final boolean video = p.getBool("video", false);
+            final LinkManager l = lm;
+            new Thread(new Runnable() { public void run() {
+                Packet r = new Packet(Photos.RES).set("rid", rid).set("op", op);
+                try {
+                    if ("list".equals(op)) Photos.list(LinkService.this, since, limit, r);
+                    else if ("get".equals(op)) { Photos.send(LinkService.this, l, d, id, video, rid); r.set("ok", true); }
+                } catch (Exception e) { r.set("error", String.valueOf(e.getMessage())); }
+                d.send(r);
+            } }, "starry-photos").start();
         } else if (Usage.REQ.equals(p.type)) {   // 电脑要使用记录（群星学习：电脑没开的那段时间手机在干啥）
             final String rid = p.getString("rid", ""); final long since = p.getLong("since", 0);
             new Thread(new Runnable() { public void run() {
@@ -367,8 +419,9 @@ public class LinkService extends Service implements LinkManager.Host {
             } }, "starry-usage").start();
         } else if (HUBCFG.equals(p.type)) {
             String hubs = p.getString("hubs", ""), key = p.getString("key", ""), hid = p.getString("id", "");
-            if (hubs.isEmpty() || key.isEmpty()) return;
             SharedPreferences hp = getSharedPreferences("hub", MODE_PRIVATE);
+            if (p.has("clipNotify")) hp.edit().putBoolean("clip_notify", p.getBool("clipNotify", true)).apply();
+            if (hubs.isEmpty() || key.isEmpty()) return;
             boolean changed = !hubs.equals(hp.getString("hub", "")) || !key.equals(hp.getString("secret", "")) || (!hid.isEmpty() && !hid.equals(hp.getString("id", "")));
             if (!changed) return;
             SharedPreferences.Editor e = hp.edit().putString("hub", hubs).putString("secret", key);
@@ -396,9 +449,21 @@ public class LinkService extends Service implements LinkManager.Host {
     // ---------- 剪贴板 ----------
 
     private void writeClip(final String text, final String logMsg) {
+        long now = System.currentTimeMillis();
+        // 短时间内收到相同内容（如直连与电脑中台同时推来，或刚发出的内容回弹）→ 跳过重复写入
+        if ((text.equals(lastRemoteClip) && now - lastRemoteClipAt < 5000)
+                || (text.equals(lastSentClip) && now - lastSentClipAt < 5000)) return;
         lastRemoteClip = text;
+        lastRemoteClipAt = now;
+        lastSentClip = null;
         main.post(new Runnable() { public void run() {
-            try { clip.setPrimaryClip(ClipData.newPlainText("群星", text)); log(logMsg + "：" + preview(text)); }
+            try {
+                clip.setPrimaryClip(ClipData.newPlainText("群星", text));
+                log(logMsg + "：" + preview(text));
+                if (logMsg.startsWith("剪贴板") && getSharedPreferences("hub", MODE_PRIVATE).getBoolean("clip_notify", true)) {
+                    showClipBanner(logMsg, text);
+                }
+            }
             catch (Exception e) { log("写剪贴板失败：" + e.getMessage()); }
         } });
     }
@@ -407,15 +472,22 @@ public class LinkService extends Service implements LinkManager.Host {
         String text = null;
         try {
             ClipData cd = clip.getPrimaryClip();
-            if (cd != null && cd.getItemCount() > 0 && cd.getItemAt(0).getText() != null) text = cd.getItemAt(0).getText().toString();
+            if (cd != null && cd.getItemCount() > 0) {
+                CharSequence cs = cd.getItemAt(0).coerceToText(this);
+                if (cs != null) text = cs.toString();
+            }
         } catch (Exception e) { return; }   // 后台读会被拒：交给 starry_clip 拉起读取窗
         if (text != null) sendLocalClip(text, "监听");
     }
 
-    /** 本机复制的内容 → 所有在线的已配对设备（去掉"刚从别处收到的"和"刚发过的"） */
+    /** 本机复制的内容 → 所有在线的已配对设备（去掉"刚从别处收到的"和"刚发过的"；手动发送允许重发） */
     static void sendLocalClip(final String text, final String src) {
-        if (text == null || text.isEmpty() || text.equals(lastRemoteClip) || text.equals(lastSentClip)) return;
+        if (text == null || text.isEmpty()) return;
+        boolean manual = "手动".equals(src);
+        if (!manual && (text.equals(lastRemoteClip) || text.equals(lastSentClip))) return;
         lastSentClip = text;
+        lastSentClipAt = System.currentTimeMillis();
+        lastRemoteClip = null;
         new Thread(new Runnable() { public void run() {
             LinkManager l = lm;
             LinkService s = inst;
@@ -429,16 +501,49 @@ public class LinkService extends Service implements LinkManager.Host {
 
     // ---------- 文件 / 文字 / 链接 ----------
 
+    static String saveDirLabel(Context c) {
+        SharedPreferences sp = prefs(c);
+        String tree = sp.getString("save_tree_uri", "");
+        if (tree != null && !tree.isEmpty()) {
+            String lbl = sp.getString("save_tree_label", "");
+            return (lbl != null && !lbl.isEmpty()) ? lbl : "自定义目录";
+        }
+        return "Download/群星";
+    }
+
     private void receiveFile(LinkManager.Device d, Packet p) {
         String name = p.getString("filename", "file").replaceAll("[\\\\/:*?\"<>|]", "_");
         ContentResolver cr = getContentResolver();
         Uri uri = null;
+        String saveLabel = saveDirLabel(this);
+        boolean usedMediaStore = false;
         try {
-            ContentValues v = new ContentValues();
-            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-            v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/群星");
-            v.put(MediaStore.MediaColumns.IS_PENDING, 1);
-            uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            String treeStr = prefs(this).getString("save_tree_uri", "");
+            if (treeStr != null && !treeStr.isEmpty()) {
+                try {
+                    Uri treeUri = Uri.parse(treeStr);
+                    String docId = DocumentsContract.getTreeDocumentId(treeUri);
+                    Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                    String ext = "";
+                    int dot = name.lastIndexOf('.');
+                    if (dot > 0 && dot < name.length() - 1) ext = name.substring(dot + 1).toLowerCase(Locale.US);
+                    String mime = ext.isEmpty() ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                    if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
+                    uri = DocumentsContract.createDocument(cr, parentUri, mime, name);
+                } catch (Exception ex) {
+                    log("自定义目录不可用，回退到 Download/群星：" + ex.getMessage());
+                    uri = null;
+                }
+            }
+            if (uri == null) {
+                usedMediaStore = true;
+                saveLabel = "Download/群星";
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/群星");
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            }
             OutputStream out = cr.openOutputStream(uri);
             final int nid = notifId(d.id) + 5 + (name.hashCode() & 0xFF) * 8;
             final String dn = d.name, fn = name;
@@ -448,21 +553,24 @@ public class LinkService extends Service implements LinkManager.Host {
                 public void update(long done, long total) { progressNotif(nid, "接收 " + fn + " ← " + dn, done, total); }
             });
             out.close();
-            v.clear();
-            v.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            cr.update(uri, v, null, null);
+            if (usedMediaStore) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                cr.update(uri, v, null, null);
+            }
             long ms = Math.max(1, System.currentTimeMillis() - t0);
-            log("收到 " + name + "（" + human(n) + "，" + human(n * 1000 / ms) + "/s）→ 下载/群星");
+            log("收到 " + name + "（" + human(n) + "，" + human(n * 1000 / ms) + "/s）→ " + saveLabel);
             Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, cr.getType(uri))
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-            Notification nn = new Notification.Builder(this, CH_FILE).setSmallIcon(android.R.drawable.stat_sys_download_done)
-                    .setContentTitle("收到 " + name).setContentText("来自 " + d.name + " · 在 下载/群星")
-                    .setContentIntent(PendingIntent.getActivity(this, nid, view, PendingIntent.FLAG_IMMUTABLE))
+            Notification nn = new Notification.Builder(this, CH_MSG).setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("📥 收到 " + name).setContentText("来自 " + d.name + " · 存至 " + saveLabel)
+                    .setCategory(Notification.CATEGORY_MESSAGE).setPriority(Notification.PRIORITY_HIGH)
+                    .setContentIntent(PendingIntent.getActivity(this, nid, view, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT))
                     .setAutoCancel(true).build();
             getSystemService(NotificationManager.class).notify(nid, nn);
         } catch (Exception e) {
             log("接收 " + name + " 失败：" + e.getMessage());
-            if (uri != null) try { cr.delete(uri, null, null); } catch (Exception ignored) {}
+            if (uri != null && usedMediaStore) try { cr.delete(uri, null, null); } catch (Exception ignored) {}
         }
     }
 
@@ -475,7 +583,12 @@ public class LinkService extends Service implements LinkManager.Host {
             if (d == null) return;
             boolean url = text.matches("(?s)^\\s*https?://\\S+\\s*$");
             Packet p = new Packet(SHARE).set(url ? "url" : "text", text.trim());
-            s.log((url ? "链接" : "文字") + " → " + d.name + "：" + (d.send(p) ? "已发送" : "没发出去"));
+            boolean ok = d.send(p);
+            String kind = url ? "链接" : "文字";
+            s.log(kind + " → " + d.name + "：" + (ok ? "已发送" : "没发出去"));
+            s.notifyMsg(51000 + (d.id.hashCode() & 0xFF),
+                    (ok ? "✓ 已发送" + kind + " → " : "✗ 发送失败 → ") + d.name,
+                    preview(text), null);
         } }).start();
     }
 
@@ -519,9 +632,12 @@ public class LinkService extends Service implements LinkManager.Host {
                     });
                     long ms = Math.max(1, System.currentTimeMillis() - t0);
                     s.getSystemService(NotificationManager.class).cancel(nid);
-                    s.log("发送 " + name + " → " + d.name + "：" + (ok ? "完成（" + human(size) + "，" + human(size * 1000 / ms) + "/s）" : "失败"));
+                    String detail = ok ? ("发往 " + d.name + "（" + human(size) + "，" + human(size * 1000 / ms) + "/s）") : ("发往 " + d.name + " 失败");
+                    s.log("发送 " + name + " → " + d.name + "：" + (ok ? "完成" : "失败"));
+                    s.notifyMsg(52000 + (name.hashCode() & 0xFF), (ok ? "✓ 已发送 " : "✗ 发送失败：") + name, detail, null);
                 } catch (Exception e) {
                     s.log("发送 " + name + " 失败：" + e.getMessage());
+                    s.notifyMsg(52000 + (name.hashCode() & 0xFF), "✗ 发送失败：" + name, String.valueOf(e.getMessage()), null);
                 }
             }
         } }).start();
@@ -632,6 +748,82 @@ public class LinkService extends Service implements LinkManager.Host {
     private void notifyChat() { Runnable r = chatListener; if (r != null) main.post(r); }
 
     // ---------- 小工具 ----------
+
+    private void showClipBanner(String title, String text) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) return;
+        // 先取消旧横幅再发新横幅，确保 ColorOS / Android 每次都以顶部悬浮横幅滑出而不是静默更新
+        nm.cancel(43);
+        Intent recopy = new Intent(this, LinkService.class).setAction(A_RECOPY).putExtra("text", text);
+        PendingIntent piRecopy = PendingIntent.getService(this, 4301, recopy,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification.Builder b = new Notification.Builder(this, CH_MSG)
+                .setSmallIcon(statIcon(this))
+                .setContentTitle("📋 " + title)
+                .setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setCategory(Notification.CATEGORY_MESSAGE)
+                .setPriority(Notification.PRIORITY_HIGH)
+                .setOnlyAlertOnce(false)
+                .setAutoCancel(true)
+                .setContentIntent(piRecopy)
+                .addAction(new Notification.Action.Builder(null, "重新复制", piRecopy).build());
+        String trim = text == null ? "" : text.trim();
+        if (trim.startsWith("http://") || trim.startsWith("https://")) {
+            Intent openUrl = new Intent(Intent.ACTION_VIEW, Uri.parse(trim)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            PendingIntent piUrl = PendingIntent.getActivity(this, 4302, openUrl,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            b.addAction(new Notification.Action.Builder(null, "打开链接", piUrl).build());
+        }
+        nm.notify(43, b.build());
+    }
+
+    // ---------- 状态栏常驻快捷分享通知（实时显示每台在线设备） ----------
+
+    private Notification buildStatusNotif() {
+        LinkManager l = lm;
+        List<String> lines = new ArrayList<String>();
+        if (l != null) {
+            for (LinkManager.Device d : l.devices()) {
+                if (d.isPaired() && d.isConnected()) {
+                    String icon = "tablet".equals(d.type) ? "📟" : ("phone".equals(d.type) ? "📱" : "💻");
+                    String bat = BATTERY_OF.get(d.id);
+                    lines.add(icon + " " + d.name + " · 在线" + (bat != null ? " " + bat : ""));
+                }
+            }
+        }
+        String title = lines.isEmpty() ? "✦ 群星 · 等待设备连接" : ("✦ 群星 · " + lines.size() + " 台设备在线");
+        String summary = lines.isEmpty() ? "点击打开群星或等待附近设备上线" : lines.get(0) + (lines.size() > 1 ? " 等 " + lines.size() + " 台" : "");
+        StringBuilder big = new StringBuilder();
+        for (int i = 0; i < lines.size(); i++) {
+            if (i > 0) big.append('\n');
+            big.append(lines.get(i));
+        }
+        if (lines.isEmpty()) big.append("正在局域网 / Tailscale 寻找已配对设备");
+
+        Intent shareIn = new Intent(this, ShareActivity.class)
+                .setAction("com.starry.link.ACTION_QUICK_SHARE")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent piShare = PendingIntent.getActivity(this, 101, shareIn,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        return new Notification.Builder(this, CH_SVC)
+                .setSmallIcon(statIcon(this))
+                .setContentTitle(title)
+                .setContentText(summary)
+                .setStyle(new Notification.BigTextStyle().bigText(big.toString()))
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(piShare)
+                .addAction(new Notification.Action.Builder(null, "发文件/文字", piShare).build())
+                .addAction(new Notification.Action.Builder(null, "打开群星", openApp()).build())
+                .build();
+    }
+
+    private void updateStatusNotif() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm != null) nm.notify(1, buildStatusNotif());
+    }
 
     private void notifyMsg(int id, String title, String text, PendingIntent pi) {
         Notification.Builder b = new Notification.Builder(this, CH_MSG).setSmallIcon(statIcon(this))
