@@ -55,9 +55,12 @@ final class Ui {
     StarField sky() { return new StarField(a, theme); }
 
     static final class StarField extends View {
-        private final float[] sx = new float[150], sy = new float[150], sr = new float[150], sp = new float[150];
+        private final float[] sx = new float[120], sy = new float[120], sr = new float[120], sp = new float[120];
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final String[] t;
+        private int lastW, lastH;
+        private RadialGradient g1, g2, g3;
+        private final android.graphics.Matrix mat = new android.graphics.Matrix();
         private long meteorAt;
         private float mx, my;
 
@@ -68,36 +71,51 @@ final class Ui {
             for (int i = 0; i < sx.length; i++) { sx[i] = r.nextFloat(); sy[i] = r.nextFloat(); sr[i] = (float) (Math.pow(r.nextFloat(), 2.2) * 2.2 + .5); sp[i] = r.nextFloat() * 6.28f; }
         }
 
-        private void blob(Canvas c, float x, float y, float r, String col, int alpha) {
+        private RadialGradient makeBlob(float r, String col, int alpha) {
             int b = Color.parseColor(col) & 0x00FFFFFF;
-            p.setShader(new RadialGradient(x, y, r, new int[]{b | (alpha << 24), b | ((alpha / 3) << 24), b}, new float[]{0, .5f, 1}, Shader.TileMode.CLAMP));
+            return new RadialGradient(0, 0, Math.max(1f, r),
+                    new int[]{b | (alpha << 24), b | ((alpha / 3) << 24), b},
+                    new float[]{0, .5f, 1}, Shader.TileMode.CLAMP);
+        }
+
+        private void drawCachedBlob(Canvas c, RadialGradient g, float x, float y, float r) {
+            mat.setTranslate(x, y);
+            g.setLocalMatrix(mat);
+            p.setShader(g);
             c.drawCircle(x, y, r, p);
             p.setShader(null);
         }
 
         @Override protected void onDraw(Canvas c) {
             int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float m = Math.max(w, h);
+            if (w != lastW || h != lastH || g1 == null) {
+                lastW = w; lastH = h;
+                g1 = makeBlob(m * .55f, t[2], 0x50);
+                g2 = makeBlob(m * .50f, t[3], 0x46);
+                g3 = makeBlob(m * .26f, t[4], 0x26);
+            }
             c.drawColor(Color.parseColor(t[5]));
             long now = SystemClock.uptimeMillis();
             float drift = (float) Math.sin(now / 30000.0) * 0.03f;
-            float m = Math.max(w, h);
-            blob(c, w * (.85f + drift), h * .10f, m * .55f, t[2], 0x50);
-            blob(c, w * (.10f - drift), h * .80f, m * .50f, t[3], 0x46);
-            blob(c, w * .55f, h * (.48f + drift), m * .26f, t[4], 0x26);
+            drawCachedBlob(c, g1, w * (.85f + drift), h * .10f, m * .55f);
+            drawCachedBlob(c, g2, w * (.10f - drift), h * .80f, m * .50f);
+            drawCachedBlob(c, g3, w * .55f, h * (.48f + drift), m * .26f);
             for (int i = 0; i < sx.length; i++) {
                 float k = .45f + .55f * (float) Math.sin(sp[i] + now / 1000.0 * (.5 + sr[i] * .4));
                 p.setColor(Color.argb((int) (210 * k), 255, 255, 255));
                 c.drawCircle(sx[i] * w, sy[i] * h, sr[i] * .7f, p);
                 if (sr[i] > 1.9f) { p.setColor(Color.argb((int) (36 * k), 255, 255, 255)); c.drawCircle(sx[i] * w, sy[i] * h, sr[i] * 2.6f, p); }
             }
-            if (now - meteorAt > 9000 + (sx[(int) (now % 150)] * 6000)) { meteorAt = now; mx = w * (.4f + sy[(int) (now % 150)] * .6f); my = h * .05f; }
+            if (now - meteorAt > 9000 + (sx[(int) (now % sx.length)] * 6000)) { meteorAt = now; mx = w * (.4f + sy[(int) (now % sx.length)] * .6f); my = h * .05f; }
             float life = (now - meteorAt) / 900f;
             if (life < 1) {
                 float x = mx - life * w * .35f, y = my + life * h * .18f;
                 p.setStrokeWidth(2.5f); p.setColor(Color.argb((int) (230 * (1 - life)), 255, 245, 225));
                 c.drawLine(x, y, x + w * .08f, y - h * .04f, p);
             }
-            postInvalidateDelayed(60);
+            postInvalidateDelayed(48);
         }
     }
 
@@ -156,16 +174,32 @@ final class Ui {
         return t;
     }
 
+    /** 丝滑按压微缩反馈（避免生硬点击） */
+    static void pressScale(final View v) {
+        v.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View view, android.view.MotionEvent e) {
+                int act = e.getActionMasked();
+                if (act == android.view.MotionEvent.ACTION_DOWN) {
+                    view.animate().scaleX(0.96f).scaleY(0.96f).setDuration(90).start();
+                } else if (act == android.view.MotionEvent.ACTION_UP || act == android.view.MotionEvent.ACTION_CANCEL) {
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(140).start();
+                }
+                return false;
+            }
+        });
+    }
+
     /** 胶囊按钮。kind：0 普通 1 主色 2 危险 */
     TextView pill(String s, int kind, View.OnClickListener l) {
         TextView b = bold(s, 13.5f, kind == 1 ? TEXT : kind == 2 ? 0xFFFF9AA8 : TEXT);
         b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(14), dp(7), dp(14), dp(7));
+        b.setPadding(dp(14), dp(8), dp(14), dp(8));
         int fill = kind == 1 ? alpha(acc, 0x4A) : kind == 2 ? 0x22FF5A78 : 0x16FFFFFF;
         int stroke = kind == 1 ? alpha(acc, 0xAA) : kind == 2 ? 0x55FF6E87 : 0x24FFFFFF;
         b.setBackground(ripple(pillBg(fill, stroke, 999)));
         b.setOnClickListener(l);
         b.setClickable(true);
+        pressScale(b);
         return b;
     }
 
@@ -178,6 +212,7 @@ final class Ui {
         t.setBackground(ripple(glass(18)));
         t.setClickable(true);
         t.setOnClickListener(l);
+        pressScale(t);
         TextView i = text(icon, 22, TEXT);
         i.setGravity(Gravity.CENTER);
         t.addView(i);

@@ -159,6 +159,20 @@ public final class LinkManager {
 
     public void addUnicastTarget(String host) { unicastTargets.add(host); }
 
+    /** 收到 BLE v2 加密广播解出的 IP + 端口 → 若未连上该 IP 则主动发起 TCP/TLS 直连 */
+    public void dialDirect(final String ip, final int port) {
+        if (ip == null || ip.isEmpty() || port <= 0 || port > 65535) return;
+        for (Device d : devices()) {
+            if (d.isConnected() && ip.equals(d.address)) return;
+        }
+        unicastTargets.add(ip);
+        thread("ble-dial", new Runnable() {
+            public void run() {
+                connectTo(ip, port, null);
+            }
+        });
+    }
+
     // ---------- 启动 / 停止 ----------
 
     public void start() throws Exception {

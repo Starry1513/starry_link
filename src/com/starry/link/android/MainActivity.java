@@ -35,11 +35,12 @@ public class MainActivity extends Activity {
     private View statusDot;
     private EditText nameEdit, bleNameEdit, uniEdit, rssiEdit;
     private String fileTarget;
+    private final android.os.Handler refreshHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private boolean refreshScheduled;
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        if (android.os.Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
         LinkService.start(this, null, null);
         ui = new Ui(this);
 
@@ -71,6 +72,13 @@ public class MainActivity extends Activity {
         statusText = ui.bold("启动中", 12, Ui.SUB);
         ui.add(st, statusText);
         ui.add(head, st);
+        TextView wizBtn = ui.pill("向导", 0, new View.OnClickListener() {
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, SetupWizardActivity.class));
+                overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+            }
+        });
+        ui.add(head, wizBtn);
         col.addView(head);
 
         // ---- 快捷操作 ----
@@ -190,14 +198,28 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        LinkService.uiListener = new Runnable() { public void run() { refresh(); } };
+        LinkService.uiListener = new Runnable() { public void run() { scheduleRefresh(); } };
         refresh();
     }
 
     @Override
     protected void onPause() {
         LinkService.uiListener = null;
+        refreshHandler.removeCallbacksAndMessages(null);
+        refreshScheduled = false;
         super.onPause();
+    }
+
+    /** 150ms 防抖合并刷新：避免蓝牙扫描/日志频繁重建 View 导致滚动卡顿或按钮点不中 */
+    private void scheduleRefresh() {
+        if (refreshScheduled) return;
+        refreshScheduled = true;
+        refreshHandler.postDelayed(new Runnable() {
+            public void run() {
+                refreshScheduled = false;
+                refresh();
+            }
+        }, 150);
     }
 
     private void refresh() {
@@ -275,26 +297,32 @@ public class MainActivity extends Activity {
         if (lm == null) return;
         List<LinkManager.Device> ds = new ArrayList<LinkManager.Device>(lm.devices());
         Collections.sort(ds, new Comparator<LinkManager.Device>() { public int compare(LinkManager.Device x, LinkManager.Device y) { return score(y) - score(x); } });
-        // 通知同步还没开：提示一下，点一下去系统设置里开
-        if (!NotifListener.enabled(this)) {
-            LinearLayout nc = ui.card();
-            nc.addView(ui.bold("通知同步还没打开", 15, Ui.TEXT));
-            nc.addView(ui.text("打开后手机通知会出现在电脑的群星里，电脑上能直接回复、划掉。", 12.5f, Ui.SUB));
-            LinearLayout nb = ui.row(8); nb.setPadding(0, ui.dp(10), 0, 0);
-            ui.add(nb, ui.pill("去打开", 1, new View.OnClickListener() { public void onClick(View v) {
-                try { startActivity(new android.content.Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")); } catch (Exception ignored) {} } }));
-            nc.addView(nb);
-            devList.addView(nc);
-        }
-        if (!Ctl.on()) {   // 星链控制（无障碍）还没开
-            LinearLayout cc = ui.card();
-            cc.addView(ui.bold("星链控制还没打开", 15, Ui.TEXT));
-            cc.addView(ui.text("打开后，你的群星电脑（和 Claude）能读这台设备屏幕上的文字、按文字点按钮、输入、返回。只接受已配对的群星电脑和 adb。", 12.5f, Ui.SUB));
-            LinearLayout cb = ui.row(8); cb.setPadding(0, ui.dp(10), 0, 0);
-            ui.add(cb, ui.pill("去无障碍里打开", 1, new View.OnClickListener() { public void onClick(View v) {
-                try { startActivity(new android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)); } catch (Exception ignored) {} } }));
-            cc.addView(cb);
-            devList.addView(cc);
+        // 统一紧凑的权限/连接向导条（替代原来堆在设备列表顶部的多张大警告卡）
+        int missingCore = SetupWizardActivity.missingCoreCount(this);
+        int missingExtra = (NotifListener.enabled(this) ? 0 : 1) + (Ctl.on() ? 0 : 1)
+                + (Report.usageGranted(this) ? 0 : 1) + (Photos.granted(this) ? 0 : 1);
+        if (missingCore > 0 || missingExtra > 0) {
+            LinearLayout banner = ui.card();
+            LinearLayout brow = ui.row(10);
+            LinearLayout binfo = new LinearLayout(this);
+            binfo.setOrientation(LinearLayout.VERTICAL);
+            String title = missingCore > 0
+                    ? ("还有 " + missingCore + " 项基础权限未开启")
+                    : ("基础权限已就绪 · 还有 " + missingExtra + " 项进阶能力可开启");
+            binfo.addView(ui.bold(title, 14.5f, missingCore > 0 ? Ui.WARN : Ui.TEXT));
+            TextView bsub = ui.text("打开分步向导，逐项勾选并一键配对电脑", 12, Ui.SUB);
+            bsub.setPadding(0, ui.dp(2), 0, 0);
+            binfo.addView(bsub);
+            ui.addWeighted(brow, binfo);
+            final int jumpStep = missingCore > 0 ? 1 : 2;
+            ui.add(brow, ui.pill("去配置", 1, new View.OnClickListener() {
+                public void onClick(View v) {
+                    startActivity(new Intent(MainActivity.this, SetupWizardActivity.class).putExtra("step", jumpStep));
+                    overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+                }
+            }));
+            banner.addView(brow);
+            devList.addView(banner);
         }
         for (LinkManager.Device d : ds) devList.addView(deviceCard(d));
         if (ds.isEmpty()) {

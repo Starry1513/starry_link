@@ -149,14 +149,40 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() { try { unregisterReceiver(cfgRx); } catch (Exception ignored) { } super.onDestroy(); }
     private void openLink() { startActivity(new Intent(this, com.starry.link.android.MainActivity.class)); }
 
-    /** 还没拿到中台地址：不让人手填口令，引导去星链和电脑配对（配好电脑会自动把地址和口令发过来） */
+    /** 还没拿到中台地址：引导进入分步新手向导（权限授权 → 配对电脑 → 自动下发地址和口令） */
     private void waitPairing() {
         cover.setVisibility(View.VISIBLE);
-        msg.setText("还没连上电脑上的群星\n\n点右下角「✦ 星链」，和电脑「群星·MSI」配对一次，\n电脑会自动把地址发过来，这里就连上了（不用输口令）");
-        Button manual = new Button(this); manual.setText("手动填写（备用）"); manual.setAllCaps(false); manual.setTextColor(0x99A4ADC2);
+        msg.setText("欢迎使用群星\n\n只需 3 步完成权限授权并连上你的电脑，\n电脑会自动同步地址与加密口令，无需手动填写");
+        Button start = new Button(this);
+        start.setText("✨ 开始配置（3 步连上电脑）");
+        start.setAllCaps(false);
+        start.setTextColor(Color.WHITE);
+        start.setBackground(StarField.button(this, accent(), true));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+        slp.topMargin = (int) (10 * getResources().getDisplayMetrics().density);
+        start.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, com.starry.link.android.SetupWizardActivity.class));
+                overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+            }
+        });
+        cover.addView(start, slp);
+
+        Button manual = new Button(this); manual.setText("手动填写地址（备用）"); manual.setAllCaps(false); manual.setTextColor(0x99A4ADC2);
         manual.setBackgroundColor(Color.TRANSPARENT);
         manual.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { setupForm(); } });
         cover.addView(manual);
+
+        if (!getSharedPreferences("link", MODE_PRIVATE).getBoolean("wizard_done", false)) {
+            ui.postDelayed(new Runnable() {
+                public void run() {
+                    if (!isFinishing() && !Beacon.configured(MainActivity.this)) {
+                        startActivity(new Intent(MainActivity.this, com.starry.link.android.SetupWizardActivity.class));
+                        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+                    }
+                }
+            }, 350);
+        }
     }
 
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); if (take(i)) { Beacon.start(this); connect(); } }

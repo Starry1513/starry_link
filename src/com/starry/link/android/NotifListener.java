@@ -37,6 +37,10 @@ public class NotifListener extends NotificationListenerService {
     static final Map<String, Notification.Action> REPLY = Collections.synchronizedMap(new LinkedHashMap<String, Notification.Action>() {
         protected boolean removeEldestEntry(Map.Entry<String, Notification.Action> e) { return size() > 200; }
     });
+    // 通知 key → 点击通知打开对应私信页面的 PendingIntent（用于小红书/抖音等无 RemoteInput 的星枢代回）
+    static final Map<String, android.app.PendingIntent> OPEN = Collections.synchronizedMap(new LinkedHashMap<String, android.app.PendingIntent>() {
+        protected boolean removeEldestEntry(Map.Entry<String, android.app.PendingIntent> e) { return size() > 200; }
+    });
     // 通知 key → 已分配的 requestReplyId（同一条通知更新时复用，电脑那边的回复框不会失效）
     static final Map<String, String> RID_OF = Collections.synchronizedMap(new HashMap<String, String>());
     // 通知回调在主线程，网络发送挪到后台线程
@@ -84,6 +88,7 @@ public class NotifListener extends NotificationListenerService {
                 .set("title", t).set("text", x).set("ticker", app + ": " + t + (x.isEmpty() ? "" : " — " + x))
                 .set("isClearable", sbn.isClearable()).set("time", String.valueOf(sbn.getPostTime())).set("silent", false);
         if (n.category != null && !n.category.isEmpty()) p.set("category", n.category);
+        if (n.contentIntent != null) OPEN.put(sbn.getKey(), n.contentIntent);
         boolean hasReply = false;
         if (n.actions != null) for (Notification.Action a : n.actions) {
             RemoteInput[] ris = a.getRemoteInputs();
@@ -127,7 +132,8 @@ public class NotifListener extends NotificationListenerService {
         }
         if ("com.tencent.mm".equals(pkg) || "com.tencent.mobileqq".equals(pkg) || "com.tencent.wework".equals(pkg)
                 || "com.alibaba.android.rimet".equals(pkg) || "com.ss.android.lark".equals(pkg)
-                || "org.telegram.messenger".equals(pkg) || "com.whatsapp".equals(pkg)) {
+                || "org.telegram.messenger".equals(pkg) || "com.whatsapp".equals(pkg)
+                || "com.discord".equals(pkg) || "com.discord.canary".equals(pkg) || "com.discord.beta".equals(pkg)) {
             if (isNoise && !isDmHint) return "other";
             if (full.contains("已登录") || full.contains("正在运行")) return "other";
             return "dm";
@@ -174,7 +180,14 @@ public class NotifListener extends NotificationListenerService {
         } catch (Exception ex) { return "回复失败：" + ex.getMessage(); }
     }
 
+    static void open(String key) {
+        android.app.PendingIntent pi = OPEN.get(key);
+        if (pi == null) return;
+        try { pi.send(); } catch (Exception ex) { log("打开通知对应会话失败：" + ex.getMessage()); }
+    }
+
     static void dismiss(String key) {
+        OPEN.remove(key);
         NotifListener s = inst;
         if (s != null) try { s.cancelNotification(key); } catch (Exception ignored) {}
     }

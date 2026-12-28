@@ -67,12 +67,13 @@ public class LinkService extends Service implements LinkManager.Host {
     static final String CH_SVC = "svc", CH_PAIR = "pair", CH_MSG = "msg", CH_CLIP = "clip_banner", CH_FIND = "find", CH_FILE = "file";
     static final String A_ACCEPT = "accept", A_REJECT = "reject", A_PAIR = "pair", A_UNPAIR = "unpair",
             A_PING = "ping", A_ANNOUNCE = "announce", A_RING = "ring", A_SENDCLIP = "sendclip", A_RECOPY = "recopy", A_STOPRING = "stopring",
-            A_CONFIG = "config", A_CHAT = "chat", A_SENDFILE = "sendfile", A_BLE = "ble";
+            A_CONFIG = "config", A_CHAT = "chat", A_SENDFILE = "sendfile", A_BLE = "ble",
+            A_WADB_START = "wadb_start", A_WADB_CODE = "wadb_code";
     static final String SHARE = "kdeconnect.share.request", FIND = "kdeconnect.findmyphone.request",
             BATTERY = "kdeconnect.battery", CHAT = "starry.chat", ACK = "starry.ack",
-            HUBCFG = "starry.hubcfg",
+            HUBCFG = "starry.hubcfg", WADB_PAIR = "starry.wadb.pair", WADB_PAIR_RES = "starry.wadb.pair.res",
             REPORT_REQ = "starry.report.request", REPORT = "starry.report",
-            RUNCMD = "kdeconnect.runcommand", RUNREQ = "kdeconnect.runcommand.request";   // 电脑命令：电脑发来命令列表，手机上点一下让电脑执行   // 电脑面板看「设备详情」：要 → 回本机信息（Report.java）   // 电脑（已配对）发来：群星中台地址 + 口令 + 这台设备在中台里的 id → 写进面板设置，免手填
+            RUNCMD = "kdeconnect.runcommand", RUNREQ = "kdeconnect.runcommand.request";
 
     static volatile LinkService inst;
     static volatile LinkManager lm;
@@ -137,7 +138,15 @@ public class LinkService extends Service implements LinkManager.Host {
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
         netCb = new ConnectivityManager.NetworkCallback() {
             public void onAvailable(Network network) {
-                main.postDelayed(new Runnable() { public void run() { keepWifiAdb(); LinkManager l = lm; if (l != null) l.announce(); } }, 1500);
+                main.postDelayed(new Runnable() {
+                    public void run() {
+                        keepWifiAdb();
+                        LinkManager l = lm;
+                        if (l != null) l.announce();
+                        Shine sh = shine;
+                        if (sh != null) sh.refreshAdvertising();
+                    }
+                }, 1500);
             }
         };
         try { cm.registerDefaultNetworkCallback(netCb); } catch (Exception ignored) {}
@@ -187,12 +196,14 @@ public class LinkService extends Service implements LinkManager.Host {
             Identity me = Identity.loadOrCreate(new File(dir, "id"), name, type);
             if (!name.equals(me.name)) { me.name = name; me.save(new File(dir, "id")); }
             List<String> caps = Arrays.asList(Packet.PING, Packet.CLIPBOARD, Packet.CLIPBOARD_CONNECT, SHARE, FIND, BATTERY,
-                    CHAT, ACK, LinkManager.PRESENCE, HUBCFG, REPORT_REQ,
+                    CHAT, ACK, LinkManager.PRESENCE, HUBCFG, WADB_PAIR, WADB_PAIR_RES, REPORT_REQ,
                     NotifListener.NOTIF, NotifListener.NREPLY, NotifListener.NREQ, RUNCMD, RUNREQ, Usage.REQ, Ctl.REQ, Photos.REQ);
             LinkManager l = new LinkManager(me, new TrustStore(new File(dir, "trusted")), this, caps, caps);
             for (String h : prefs(this).getString("unicast", "").split("[,\\s]+")) if (!h.trim().isEmpty()) l.addUnicastTarget(h.trim());
             l.start();
             lm = l;
+            Shine sh = shine;
+            if (sh != null) sh.refreshAdvertising();
             status = "运行中 · TCP " + l.tcpPort + " · " + me.name;
             log("我是 " + me.name + "（" + me.deviceId + "）");
         } catch (Exception e) {
@@ -224,6 +235,16 @@ public class LinkService extends Service implements LinkManager.Host {
                 if (intent.hasExtra("on")) prefs(this).edit().putBoolean("ble", intent.getBooleanExtra("on", true)).apply();
                 Shine sh = shine;
                 if (sh != null) sh.restart();
+                return START_STICKY;
+            }
+            if (A_WADB_START.equals(a)) {
+                startWadbPairingNotif();
+                return START_STICKY;
+            }
+            if (A_WADB_CODE.equals(a)) {
+                android.os.Bundle rb = android.app.RemoteInput.getResultsFromIntent(intent);
+                String code = rb != null ? String.valueOf(rb.getCharSequence("wadb_code", "")) : intent.getStringExtra("code");
+                handleWadbCodeInput(code == null ? "" : code.trim());
                 return START_STICKY;
             }
             if (A_CONFIG.equals(a)) {   // adb 调试用：--es name … --es unicast …
@@ -429,15 +450,24 @@ public class LinkService extends Service implements LinkManager.Host {
             else if (hp.getString("id", "").isEmpty()) e.putString("id", Build.MODEL.toLowerCase().replace(' ', '-'));
             e.apply();
             sendBroadcast(new Intent("com.starry.link.HUBCFG").setPackage(getPackageName()));
+            Shine sh = shine;
+            if (sh != null) sh.refreshAdvertising();
             log("从 " + d.name + " 收到群星面板地址，已自动设置");
         } else if (NotifListener.NREPLY.equals(p.type)) {
             String err = NotifListener.reply(p.getString("requestReplyId", ""), p.getString("message", ""));
             log(err == null ? "已替 " + d.name + " 回复通知" : err);
         } else if (NotifListener.NREQ.equals(p.type)) {
+            if (p.has("open")) NotifListener.open(p.getString("open", ""));
             if (p.has("cancel")) NotifListener.dismiss(p.getString("cancel", ""));
             if (p.getBool("request", false)) NotifListener.sendAllTo(d);
         } else if (RUNCMD.equals(p.type)) {
             if (p.has("commandList")) { CMDS.put(d.id, p.getString("commandList", "{}")); notifyUi(); }
+        } else if (WADB_PAIR_RES.equals(p.type)) {
+            boolean ok = p.getBool("ok", false);
+            String msg = p.getString("msg", ok ? "无线 ADB 配对并授权成功" : "无线 ADB 配对失败");
+            log("无线调试配对结果：" + msg);
+            notifyMsg(7702, ok ? "✓ 无线调试已就绪" : "无线调试配对未完成", msg, openApp());
+            notifyUi();
         } else if (ACK.equals(p.type)) {
             ChatStore cs = chat;
             if (cs != null) { cs.acked(p.getString("id", ""), d.id); notifyChat(); }
@@ -866,5 +896,115 @@ public class LinkService extends Service implements LinkManager.Host {
         log("蓝牙发现 " + p.name + "（" + Shine.typeLabel(p.type) + "，" + p.rssi + " dBm）");
         final LinkManager l = lm;
         if (l != null) new Thread(new Runnable() { public void run() { l.announce(); } }).start();
+    }
+
+    /** 蓝牙解出 v2 加密广播里的 IP + 端口 → 直接走 TCP/TLS 建连（绕过校园网广播隔离） */
+    void bleSawEncrypted(String ip, int port, String shortId, int rssi) {
+        log("蓝牙加密发现 " + ip + ":" + port + "（id=" + shortId + "，" + rssi + " dBm），尝试直连");
+        final LinkManager l = lm;
+        if (l != null) l.dialDirect(ip, port);
+    }
+
+    // ---------- 无线调试通知栏 6 位验证码配对（Shizuku 同款交互） ----------
+    private android.net.nsd.NsdManager nsdMgr;
+    private android.net.nsd.NsdManager.DiscoveryListener wadbNsdListener;
+    private volatile int wadbPairingPort = 0;
+
+    private void startWadbPairingNotif() {
+        wadbPairingPort = 0;
+        startWadbNsd();
+        showWadbPairingNotification("点「输入 6 位配对码」直接回复，无需离开无线调试界面");
+    }
+
+    private void startWadbNsd() {
+        stopWadbNsd();
+        try {
+            nsdMgr = (android.net.nsd.NsdManager) getSystemService(Context.NSD_SERVICE);
+            if (nsdMgr == null) return;
+            wadbNsdListener = new android.net.nsd.NsdManager.DiscoveryListener() {
+                public void onDiscoveryStarted(String t) {}
+                public void onServiceFound(android.net.nsd.NsdServiceInfo info) {
+                    try {
+                        nsdMgr.resolveService(info, new android.net.nsd.NsdManager.ResolveListener() {
+                            public void onResolveFailed(android.net.nsd.NsdServiceInfo s, int err) {}
+                            public void onServiceResolved(android.net.nsd.NsdServiceInfo s) {
+                                int p = s.getPort();
+                                if (p > 0) {
+                                    wadbPairingPort = p;
+                                    log("检测到本机无线调试配对端口：" + p);
+                                    showWadbPairingNotification("已发现配对端口 " + p + "，点「输入 6 位配对码」直接输入即可");
+                                }
+                            }
+                        });
+                    } catch (Exception ignored) {}
+                }
+                public void onServiceLost(android.net.nsd.NsdServiceInfo info) {}
+                public void onDiscoveryStopped(String t) {}
+                public void onStartDiscoveryFailed(String t, int err) { stopWadbNsd(); }
+                public void onStopDiscoveryFailed(String t, int err) {}
+            };
+            nsdMgr.discoverServices("_adb-tls-pairing._tcp.", android.net.nsd.NsdManager.PROTOCOL_DNS_SD, wadbNsdListener);
+        } catch (Exception e) {
+            log("监听无线调试配对端口失败：" + e.getMessage());
+        }
+    }
+
+    private void stopWadbNsd() {
+        try {
+            if (nsdMgr != null && wadbNsdListener != null) nsdMgr.stopServiceDiscovery(wadbNsdListener);
+        } catch (Exception ignored) {}
+        wadbNsdListener = null;
+    }
+
+    private void showWadbPairingNotification(String text) {
+        android.app.RemoteInput ri = new android.app.RemoteInput.Builder("wadb_code")
+                .setLabel("输入 6 位无线调试配对码（如 123456）")
+                .build();
+        Intent replyIntent = new Intent(this, LinkService.class).setAction(A_WADB_CODE);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
+        PendingIntent pi = PendingIntent.getService(this, 7701, replyIntent, flags);
+        Notification.Action act = new Notification.Action.Builder(null, "输入 6 位配对码", pi)
+                .addRemoteInput(ri)
+                .build();
+        Notification n = new Notification.Builder(this, CH_PAIR)
+                .setSmallIcon(statIcon(this))
+                .setContentTitle("群星 · 无线调试配对")
+                .setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setOngoing(false)
+                .setAutoCancel(false)
+                .addAction(act)
+                .build();
+        try { getSystemService(NotificationManager.class).notify(7701, n); } catch (SecurityException ignored) {}
+    }
+
+    private void handleWadbCodeInput(final String raw) {
+        final String code = raw.replaceAll("[^0-9]", "");
+        if (code.length() != 6) {
+            showWadbPairingNotification("配对码必须是 6 位数字（你输入了「" + raw + "」），请重新输入");
+            return;
+        }
+        stopWadbNsd();
+        final String ip = com.starry.link.core.BleCrypto.pickLanIp(LinkManager.localAddrs());
+        final int port = wadbPairingPort;
+        showWadbPairingNotification("已收到配对码 " + code + "，正在通知已配对电脑执行无线 ADB 配对与授权…");
+        new Thread(new Runnable() {
+            public void run() {
+                LinkManager l = lm;
+                int sent = 0;
+                if (l != null) {
+                    Packet pkt = new Packet(WADB_PAIR).set("code", code).set("ip", ip == null ? "" : ip).set("port", port);
+                    for (LinkManager.Device d : l.devices()) {
+                        if (d.isPaired() && d.isConnected() && d.send(pkt)) sent++;
+                    }
+                }
+                if (sent > 0) {
+                    log("已把无线调试配对码发给 " + sent + " 台电脑（" + (ip == null ? "?" : ip) + ":" + port + "）");
+                } else {
+                    log("无线调试配对码提交失败：当前没有在线的已配对群星电脑");
+                    showWadbPairingNotification("还没连上群星电脑：请先在向导最后一步配对电脑，再输入 6 位配对码");
+                }
+            }
+        }, "starry-wadb-pair").start();
     }
 }

@@ -28,11 +28,15 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
 
+import com.starry.link.core.BleCrypto;
+import com.starry.link.core.LinkManager;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -51,6 +55,8 @@ public class Shine {
     static final int COMPANY_ID = 0xFFFF, MAX_NAME_BYTES = 12, DEFAULT_RSSI = -85;
     static final byte[] MAGIC = {'S', 'T', 'A', 'R'};
     static final long GONE_MS = 15 * 60 * 1000L;
+    static final long ROTATE_MS = 60 * 1000L;
+    static final long V2_THROTTLE_MS = 15 * 1000L;
 
     public static final class Peer {
         public int type, rssi;
@@ -68,9 +74,10 @@ public class Shine {
     private BluetoothAdapter adapter;
     private BluetoothLeAdvertiser advertiser;
     private BluetoothLeScanner scanner;
-    private boolean advertising, scanning, started;
-    private String selfId;
+    private boolean advertising, scanning, started, encryptedAdv;
+    private String selfId, selfId2;
     private int nameLimit = MAX_NAME_BYTES;
+    private final Map<String, Long> v2Seen = Collections.synchronizedMap(new HashMap<String, Long>());
 
     Shine(LinkService s) { svc = s; }
 
@@ -125,6 +132,28 @@ public class Shine {
         startScanning();
     }
 
+    /** 网络 IP / TCP 端口 / 共享密钥更新时，仅刷新广播负载（轮换 Nonce 防追踪） */
+    void refreshAdvertising() {
+        h.post(new Runnable() {
+            public void run() {
+                if (!started || !enabled(svc) || !hasPermissions(svc) || adapter == null || !adapter.isEnabled()) return;
+                stopAdvertisingOnly();
+                startAdvertising();
+            }
+        });
+    }
+
+    @SuppressWarnings("MissingPermission")
+    private void stopAdvertisingOnly() {
+        try { if (advertiser != null) advertiser.stopAdvertising(advCb); } catch (Exception ignored) {}
+        advertising = false;
+    }
+
+    private String sharedSecret() {
+        String s = svc.getSharedPreferences("hub", Context.MODE_PRIVATE).getString("secret", "");
+        return s == null ? "" : s.trim();
+    }
+
     @SuppressWarnings("MissingPermission")
     private void startAdvertising() {
         try {
@@ -132,12 +161,30 @@ public class Shine {
             if (advertiser == null) { set("不支持 BLE 广播（只能发现别人）"); return; }
             byte[] id = makeId(androidId());
             selfId = hex(id);
+            selfId2 = BleCrypto.hex(new byte[]{id[0], id[1]});
+
+            byte[] payload = null;
+            encryptedAdv = false;
+            String secret = sharedSecret();
+            LinkManager l = LinkService.lm;
+            int port = l != null ? l.tcpPort : 0;
+            if (!secret.isEmpty() && port > 0) {
+                String lanIp = BleCrypto.pickLanIp(LinkManager.localAddrs());
+                if (lanIp != null) {
+                    payload = BleCrypto.encodeV2(secret, lanIp, port, new byte[]{id[0], id[1]});
+                    encryptedAdv = true;
+                }
+            }
+            if (payload == null) {
+                payload = encode(type(), id, shortName());
+            }
+
             AdvertiseSettings st = new AdvertiseSettings.Builder()
                     .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
                     .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
                     .setConnectable(false).setTimeout(0).build();
             AdvertiseData data = new AdvertiseData.Builder().setIncludeDeviceName(false).setIncludeTxPowerLevel(false)
-                    .addManufacturerData(COMPANY_ID, encode(type(), id, shortName())).build();
+                    .addManufacturerData(COMPANY_ID, payload).build();
             advertiser.startAdvertising(st, data, advCb);
         } catch (Exception e) {
             Log.e(TAG, "广播失败", e);
@@ -165,7 +212,8 @@ public class Shine {
             scanner = adapter.getBluetoothLeScanner();
             if (scanner == null) { set("拿不到 BLE 扫描器"); return; }
             List<ScanFilter> f = new ArrayList<ScanFilter>();
-            f.add(new ScanFilter.Builder().setManufacturerData(COMPANY_ID, MAGIC, new byte[]{1, 1, 1, 1}).build());
+            // 仅按厂商 ID 0xFFFF 过滤，同时兼容 v2 加密广播("S2")与旧版 v1 明文("STAR")
+            f.add(new ScanFilter.Builder().setManufacturerData(COMPANY_ID, new byte[0]).build());
             ScanSettings st = new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_BALANCED)
                     .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES).build();
             scanner.startScan(f, st, scanCb);
@@ -194,9 +242,29 @@ public class Shine {
     private void handle(ScanResult r) {
         ScanRecord rec = r.getScanRecord();
         if (rec == null) return;
-        Peer p = decode(rec.getManufacturerSpecificData(COMPANY_ID));
-        if (p == null || p.id.equals(selfId) || r.getRssi() < rssiThreshold(svc)) return;
+        byte[] raw = rec.getManufacturerSpecificData(COMPANY_ID);
+        if (raw == null || raw.length == 0) return;
+        if (r.getRssi() < rssiThreshold(svc)) return;
         long now = System.currentTimeMillis();
+
+        // 优先解 v2 加密广播（24 字节 "S2"）
+        String secret = sharedSecret();
+        if (!secret.isEmpty()) {
+            BleCrypto.PacketV2 v2 = BleCrypto.decodeV2(secret, raw);
+            if (v2 != null) {
+                if (v2.id.equals(selfId2)) return;
+                String k = v2.id + ":" + v2.ip + ":" + v2.port;
+                Long last = v2Seen.get(k);
+                if (last == null || now - last >= V2_THROTTLE_MS) {
+                    v2Seen.put(k, now);
+                    svc.bleSawEncrypted(v2.ip, v2.port, v2.id, r.getRssi());
+                }
+                return;
+            }
+        }
+
+        Peer p = decode(raw);
+        if (p == null || p.id.equals(selfId)) return;
         boolean fresh;
         synchronized (PEERS) {
             Peer old = PEERS.get(p.id);
@@ -232,8 +300,13 @@ public class Shine {
                 Iterator<Peer> it = PEERS.values().iterator();
                 while (it.hasNext()) if (now - it.next().lastSeen > GONE_MS) it.remove();
             }
+            // 每 60 秒轮换一次 v2 加密广播的动态 Nonce（顺便刷新变化后的局域网 IP）
+            if (advertising && !sharedSecret().isEmpty()) {
+                stopAdvertisingOnly();
+                startAdvertising();
+            }
             set(summary());
-            h.postDelayed(this, 60_000);
+            h.postDelayed(this, ROTATE_MS);
         }
     };
 
@@ -247,7 +320,8 @@ public class Shine {
 
     private String summary() {
         int n = PEERS.size();
-        String me = (advertising ? "广播中" : "未广播") + " · " + (scanning ? "扫描中" : "未扫描");
+        String advTxt = advertising ? (encryptedAdv ? "v2加密广播中" : "广播中") : "未广播";
+        String me = advTxt + " · " + (scanning ? "扫描中" : "未扫描");
         return n == 0 ? me + " · 附近还没有星" : me + " · 附近 " + n + " 颗星";
     }
 
