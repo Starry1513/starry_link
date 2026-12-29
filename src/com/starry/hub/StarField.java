@@ -87,6 +87,6 @@ public class StarField extends View {
             p.setStrokeWidth(2.5f); p.setColor(Color.argb((int) (230 * (1 - life)), 255, 245, 225));
             c.drawLine(x, y, x + w * .08f, y - h * .04f, p);
         }
-        postInvalidateDelayed(50);
+        if (isAttachedToWindow() && getVisibility() == VISIBLE) postInvalidateDelayed(50);
     }
 }

@@ -109,6 +109,7 @@ public final class LinkManager {
     private final Set<String> incomingCaps = new LinkedHashSet<String>(), outgoingCaps = new LinkedHashSet<String>();
     private final Map<String, Device> devices = Collections.synchronizedMap(new LinkedHashMap<String, Device>());
     private final Set<String> unicastTargets = Collections.synchronizedSet(new LinkedHashSet<String>());
+    private final Set<String> hostTargets = Collections.synchronizedSet(new LinkedHashSet<String>());
     private final Set<String> connecting = Collections.synchronizedSet(new LinkedHashSet<String>());
     private final Set<String> dialingIds = Collections.synchronizedSet(new LinkedHashSet<String>());
     private SSLContext ssl;
@@ -133,6 +134,7 @@ public final class LinkManager {
     public SSLContext sslContext() { return ssl; }
 
     public static final String PRESENCE = "starry.presence";
+    public static final String PEERS = "starry.peers";
 
     /** 本机所有 IPv4（局域网 + tailnet 100.x 等），告诉对方"还能从这些地址找到我" */
     public static List<String> localAddrs() {
@@ -158,6 +160,13 @@ public final class LinkManager {
     public Device device(String id) { return devices.get(id); }
 
     public void addUnicastTarget(String host) { unicastTargets.add(host); }
+
+    /** 添加常驻固定主机（支持 ip、域名、ip:port 或 域名:port），纯出站主动拨号以穿透 5G / NAT */
+    public void addHostTarget(String hostPort) {
+        if (hostPort == null) return;
+        String s = hostPort.trim();
+        if (!s.isEmpty()) hostTargets.add(s);
+    }
 
     /** 收到 BLE v2 加密广播解出的 IP + 端口 → 若未连上该 IP 则主动发起 TCP/TLS 直连 */
     public void dialDirect(final String ip, final int port) {
@@ -263,13 +272,15 @@ public final class LinkManager {
                 Device d = devices.get(e.deviceId);
                 if (d != null && d.isConnected()) continue;
                 for (String a : e.addrs) if (!uni.contains(a)) uni.add(a);
-                // 对方也是群星：知道它的 TCP 端口，直接连（不用等它回连）。
-                // 只让 deviceId 小的一方主动连、地址一个一个试，避免两边同时互连出好几条链路
-                if (e.tcpPort > 0 && me.deviceId.compareTo(e.deviceId) < 0) {
+                // 对方是常驻主机（role=host 或含 fixedHost）：客户端无条件纯出站主动拨号，打破 deviceId 大小限制以穿透 NAT；
+                // 普通对等设备仍由 deviceId 较小方主动拨号，避免同时互连
+                boolean isHostPeer = "host".equals(e.role) || (e.fixedHost != null && !e.fixedHost.isEmpty());
+                if ((isHostPeer || (e.tcpPort > 0 && me.deviceId.compareTo(e.deviceId) < 0))) {
                     final List<String> addrs = new ArrayList<String>(e.addrs);
-                    final int port = e.tcpPort;
+                    if (e.fixedHost != null && !e.fixedHost.isEmpty() && !addrs.contains(e.fixedHost)) addrs.add(e.fixedHost);
+                    final int port = e.tcpPort > 0 ? e.tcpPort : UDP_PORT;
                     final String did = e.deviceId;
-                    if (dialingIds.add(did)) thread("redial", new Runnable() { public void run() {
+                    if (!addrs.isEmpty() && dialingIds.add(did)) thread("redial", new Runnable() { public void run() {
                         try {
                             for (String a : addrs) {
                                 Device dd = devices.get(did);
@@ -279,6 +290,24 @@ public final class LinkManager {
                         } finally { dialingIds.remove(did); }
                     } });
                 }
+            }
+            // 显式配置的常驻主机固定端点（支持首次免广播配对与 5G 断线重连）
+            List<String> hosts = new ArrayList<String>();
+            synchronized (hostTargets) { hosts.addAll(hostTargets); }
+            for (final String rawHp : hosts) {
+                String h = rawHp;
+                int p = UDP_PORT;
+                int idx = rawHp.lastIndexOf(':');
+                if (idx > 0 && rawHp.indexOf(':') == idx) {
+                    try { p = Integer.parseInt(rawHp.substring(idx + 1)); h = rawHp.substring(0, idx); } catch (Exception ignored) {}
+                }
+                final String fh = h.trim();
+                final int fp = p > 0 ? p : UDP_PORT;
+                if (fh.isEmpty() || connectedIps.contains(fh)) continue;
+                final String dk = "host:" + fh + ":" + fp;
+                if (dialingIds.add(dk)) thread("host-dial", new Runnable() { public void run() {
+                    try { connectTo(fh, fp, null); } finally { dialingIds.remove(dk); }
+                } });
             }
             {
                 for (String h : uni) {
@@ -504,7 +533,24 @@ public final class LinkManager {
             return;
         }
         if (PRESENCE.equals(p.type)) {
-            trust.remember(d.id, strList(p.body.get("addrs")), (int) p.getLong("tcpPort", 0));
+            trust.remember(d.id, strList(p.body.get("addrs")), (int) p.getLong("tcpPort", 0),
+                    p.getString("role", null), p.getString("fixedHost", null));
+            return;
+        }
+        if (PEERS.equals(p.type)) {
+            Object rawPeers = p.body.get("peers");
+            if (rawPeers instanceof List) {
+                for (Object item : (List<?>) rawPeers) {
+                    if (!(item instanceof Map)) continue;
+                    @SuppressWarnings("unchecked") Map<String, Object> pm = (Map<String, Object>) item;
+                    String pid = Json.asString(pm.get("id"), "");
+                    if (pid.isEmpty() || pid.equals(me.deviceId) || !trust.isTrusted(pid)) continue;
+                    List<String> paddrs = strList(pm.get("addrs"));
+                    int pport = (int) Json.asLong(pm.get("tcpPort"), 0);
+                    trust.remember(pid, paddrs, pport, Json.asString(pm.get("role"), null), Json.asString(pm.get("fixedHost"), null));
+                    for (String a : paddrs) if (a != null && !a.isEmpty()) unicastTargets.add(a);
+                }
+            }
             return;
         }
         host.onPacket(d, p);

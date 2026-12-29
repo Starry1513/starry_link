@@ -5,6 +5,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.LinkedHashMap;
@@ -45,7 +46,11 @@ public final class Payloads {
         if (!d.send(p)) { ss.close(); return false; }
         Socket raw = null;
         try {
-            raw = ss.accept();
+            try {
+                raw = ss.accept();
+            } catch (SocketTimeoutException te) {
+                throw new Exception("等待对方连接传输端口超时（60秒，请确认同局域网或 Tailscale 已连通）");
+            }
             SSLSocket s = (SSLSocket) lm.sslContext().getSocketFactory().createSocket(raw, raw.getInetAddress().getHostAddress(), raw.getPort(), true);
             s.setUseClientMode(false);
             s.setNeedClientAuth(true);

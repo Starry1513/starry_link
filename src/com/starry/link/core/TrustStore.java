@@ -21,6 +21,8 @@ public final class TrustStore {
         public byte[] certDer;
         public List<String> addrs = new ArrayList<String>();   // 记住的地址（局域网 / tailnet），离线时单播找它
         public int tcpPort;                                    // 对方是群星设备时，它的 TCP 端口（可以直接连）
+        public String role;                                    // 对端角色（host / satellite / standalone）
+        public String fixedHost;                               // 主机模式固定地址（公网 IP 或域名）
     }
 
     private File file(String id) { return new File(dir, id.replaceAll("[^A-Za-z0-9_]", "_") + ".json"); }
@@ -40,6 +42,8 @@ public final class TrustStore {
             Object a = m.get("addrs");
             if (a instanceof List) for (Object x : (List<?>) a) e.addrs.add(String.valueOf(x));
             e.tcpPort = (int) Json.asLong(m.get("tcpPort"), 0);
+            e.role = Json.asString(m.get("role"), "");
+            e.fixedHost = Json.asString(m.get("fixedHost"), "");
             return e;
         } catch (Exception ex) { return null; }
     }
@@ -64,6 +68,10 @@ public final class TrustStore {
 
     /** 记住对方的地址（新的放最前，最多 6 个）；tcpPort>0 时一起记 */
     public synchronized void remember(String deviceId, List<String> addrs, int tcpPort) {
+        remember(deviceId, addrs, tcpPort, null, null);
+    }
+
+    public synchronized void remember(String deviceId, List<String> addrs, int tcpPort, String role, String fixedHost) {
         File f = file(deviceId);
         if (!f.exists()) return;
         try {
@@ -75,6 +83,8 @@ public final class TrustStore {
             while (cur.size() > 6) cur.remove(cur.size() - 1);
             m.put("addrs", cur);
             if (tcpPort > 0) m.put("tcpPort", tcpPort);
+            if (role != null && !role.isEmpty()) m.put("role", role);
+            if (fixedHost != null && !fixedHost.trim().isEmpty()) m.put("fixedHost", fixedHost.trim());
             Identity.write(f, Json.stringify(m).getBytes(StandardCharsets.UTF_8));
         } catch (Exception ignored) {}
     }

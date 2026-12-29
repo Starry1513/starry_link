@@ -56,9 +56,17 @@ final class Beacon {
         return o.toString().getBytes(StandardCharsets.UTF_8);
     }
 
+    /** 群星地址归一化：支持 https://domain、http://ip:port 或裸 ip:port（兼容旧写法） */
+    static String baseUrl(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        if (s.startsWith("http://") || s.startsWith("https://")) return s;
+        return "http://" + s;
+    }
+
     static void post(Context c, String hostPort) throws Exception {
         byte[] body = status(c, "").toString().getBytes(StandardCharsets.UTF_8);
-        HttpURLConnection h = (HttpURLConnection) new URL("http://" + hostPort + "/api/beacon").openConnection();
+        HttpURLConnection h = (HttpURLConnection) new URL(baseUrl(hostPort) + "/api/beacon").openConnection();
         h.setConnectTimeout(3000); h.setReadTimeout(4000);
         h.setRequestMethod("POST"); h.setDoOutput(true);
         h.setRequestProperty("Content-Type", "application/json");

@@ -29,6 +29,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
@@ -43,6 +44,8 @@ import com.starry.link.core.Payloads;
 import com.starry.link.core.TrustStore;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
@@ -196,10 +199,11 @@ public class LinkService extends Service implements LinkManager.Host {
             Identity me = Identity.loadOrCreate(new File(dir, "id"), name, type);
             if (!name.equals(me.name)) { me.name = name; me.save(new File(dir, "id")); }
             List<String> caps = Arrays.asList(Packet.PING, Packet.CLIPBOARD, Packet.CLIPBOARD_CONNECT, SHARE, FIND, BATTERY,
-                    CHAT, ACK, LinkManager.PRESENCE, HUBCFG, WADB_PAIR, WADB_PAIR_RES, REPORT_REQ,
+                    CHAT, ACK, LinkManager.PRESENCE, LinkManager.PEERS, HUBCFG, WADB_PAIR, WADB_PAIR_RES, REPORT_REQ,
                     NotifListener.NOTIF, NotifListener.NREPLY, NotifListener.NREQ, RUNCMD, RUNREQ, Usage.REQ, Ctl.REQ, Photos.REQ);
             LinkManager l = new LinkManager(me, new TrustStore(new File(dir, "trusted")), this, caps, caps);
             for (String h : prefs(this).getString("unicast", "").split("[,\\s]+")) if (!h.trim().isEmpty()) l.addUnicastTarget(h.trim());
+            for (String h : prefs(this).getString("host", "").split("[,\\s]+")) if (!h.trim().isEmpty()) l.addHostTarget(h.trim());
             l.start();
             lm = l;
             Shine sh = shine;
@@ -247,10 +251,19 @@ public class LinkService extends Service implements LinkManager.Host {
                 handleWadbCodeInput(code == null ? "" : code.trim());
                 return START_STICKY;
             }
-            if (A_CONFIG.equals(a)) {   // adb 调试用：--es name … --es unicast …
+            if (A_CONFIG.equals(a)) {   // adb 调试用：--es name … --es unicast … --es host "ip:1716"
                 SharedPreferences.Editor e = prefs(this).edit();
                 if (intent.hasExtra("name")) e.putString("name", intent.getStringExtra("name"));
                 if (intent.hasExtra("unicast")) e.putString("unicast", intent.getStringExtra("unicast"));
+                if (intent.hasExtra("host")) {
+                    String hostVal = intent.getStringExtra("host");
+                    e.putString("host", hostVal);
+                    LinkManager curLm = lm;
+                    if (curLm != null && hostVal != null) {
+                        for (String hp : hostVal.split("[,\\s]+")) if (!hp.trim().isEmpty()) curLm.addHostTarget(hp.trim());
+                        curLm.announce(false);
+                    }
+                }
                 e.apply();
                 log("设置已保存，重启服务后生效");
                 return START_STICKY;
@@ -440,19 +453,46 @@ public class LinkService extends Service implements LinkManager.Host {
             } }, "starry-usage").start();
         } else if (HUBCFG.equals(p.type)) {
             String hubs = p.getString("hubs", ""), key = p.getString("key", ""), hid = p.getString("id", "");
+            String slHost = p.getString("starlinkHost", "").trim();
+            if (!slHost.isEmpty()) {
+                String oldSl = prefs(this).getString("host", "");
+                if (!oldSl.contains(slHost)) {
+                    String nextSl = oldSl.isEmpty() ? slHost : (slHost + "," + oldSl);
+                    prefs(this).edit().putString("host", nextSl).apply();
+                }
+                LinkManager curLm = lm;
+                if (curLm != null) curLm.addHostTarget(slHost);
+            }
             SharedPreferences hp = getSharedPreferences("hub", MODE_PRIVATE);
             if (p.has("clipNotify")) hp.edit().putBoolean("clip_notify", p.getBool("clipNotify", true)).apply();
             if (hubs.isEmpty() || key.isEmpty()) return;
-            boolean changed = !hubs.equals(hp.getString("hub", "")) || !key.equals(hp.getString("secret", "")) || (!hid.isEmpty() && !hid.equals(hp.getString("id", "")));
+            // 保留已保存的 https:// 常驻主机地址，防止连一次纯局域网电脑被覆盖
+            String prevHubs = hp.getString("hub", "");
+            if (!prevHubs.isEmpty()) {
+                for (String oldItem : prevHubs.split(",")) {
+                    String t = oldItem.trim();
+                    if (t.startsWith("https://") && !hubs.contains(t)) hubs = hubs + "," + t;
+                }
+            }
+            boolean changed = !hubs.equals(prevHubs) || !key.equals(hp.getString("secret", "")) || (!hid.isEmpty() && !hid.equals(hp.getString("id", "")));
             if (!changed) return;
+            // 判断是否仅地址顺序抖动（集合一致且 key/id 未变）：静默更新持久化配置但不发广播，避免打断或重启前台面板
+            java.util.Set<String> oldSet = new java.util.HashSet<String>();
+            for (String x : prevHubs.split(",")) { String t = x.trim(); if (!t.isEmpty()) oldSet.add(t); }
+            java.util.Set<String> newSet = new java.util.HashSet<String>();
+            for (String x : hubs.split(",")) { String t = x.trim(); if (!t.isEmpty()) newSet.add(t); }
+            boolean needBroadcast = prevHubs.isEmpty() || !key.equals(hp.getString("secret", ""))
+                    || (!hid.isEmpty() && !hid.equals(hp.getString("id", ""))) || !oldSet.equals(newSet);
             SharedPreferences.Editor e = hp.edit().putString("hub", hubs).putString("secret", key);
             if (!hid.isEmpty()) e.putString("id", hid);
             else if (hp.getString("id", "").isEmpty()) e.putString("id", Build.MODEL.toLowerCase().replace(' ', '-'));
             e.apply();
-            sendBroadcast(new Intent("com.starry.link.HUBCFG").setPackage(getPackageName()));
+            if (needBroadcast) {
+                sendBroadcast(new Intent("com.starry.link.HUBCFG").setPackage(getPackageName()));
+                log("从 " + d.name + " 收到群星面板地址，已自动设置");
+            }
             Shine sh = shine;
             if (sh != null) sh.refreshAdvertising();
-            log("从 " + d.name + " 收到群星面板地址，已自动设置");
         } else if (NotifListener.NREPLY.equals(p.type)) {
             String err = NotifListener.reply(p.getString("requestReplyId", ""), p.getString("message", ""));
             log(err == null ? "已替 " + d.name + " 回复通知" : err);
@@ -622,53 +662,193 @@ public class LinkService extends Service implements LinkManager.Host {
         } }).start();
     }
 
-    static void shareUris(final Context c, final String id, final List<Uri> uris) {
-        new Thread(new Runnable() { public void run() {
-            LinkManager l = lm;
-            LinkService s = inst;
-            if (l == null || s == null) return;
-            LinkManager.Device d = l.device(id);
-            if (d == null) return;
-            ContentResolver cr = c.getContentResolver();
-            long total = 0;
-            List<String> names = new ArrayList<String>();
-            List<Long> sizes = new ArrayList<Long>();
-            for (Uri u : uris) {
-                String name = "file"; long size = -1;
-                if ("file".equals(u.getScheme())) {
-                    File f = new File(u.getPath());
-                    names.add(f.getName()); sizes.add(f.length()); total += f.length();
+    /** 在 ShareActivity / 选择器尚未关闭、临时 content:// 读权限仍有效时立即捕获内核 FD 或缓存副本 */
+    static final class StagedItem {
+        final String name;
+        final long size;
+        ParcelFileDescriptor pfd;
+        final File file;
+        final boolean deleteAfter;
+        final String error;
+
+        StagedItem(String name, long size, ParcelFileDescriptor pfd, File file, boolean deleteAfter, String error) {
+            this.name = name;
+            this.size = size;
+            this.pfd = pfd;
+            this.file = file;
+            this.deleteAfter = deleteAfter;
+            this.error = error;
+        }
+
+        InputStream open() throws Exception {
+            if (error != null) throw new Exception(error);
+            if (pfd != null) {
+                ParcelFileDescriptor cur = pfd;
+                pfd = null;
+                return new ParcelFileDescriptor.AutoCloseInputStream(cur);
+            }
+            if (file != null) return new FileInputStream(file);
+            throw new Exception("无法打开待发送文件");
+        }
+
+        void closeQuietly() {
+            if (pfd != null) {
+                try { pfd.close(); } catch (Exception ignored) {}
+                pfd = null;
+            }
+            if (deleteAfter && file != null) {
+                try { file.delete(); } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /** 必须在调用方 Activity finish() 之前同步调用，锁定每个 URI 的读权限，避免多文件排队期间被系统回收 */
+    static List<StagedItem> stageUris(Context c, List<Uri> uris) {
+        List<StagedItem> out = new ArrayList<StagedItem>();
+        if (uris == null || uris.isEmpty()) return out;
+        ContentResolver cr = c.getContentResolver();
+        File outboxDir = new File(c.getCacheDir(), "share_outbox");
+        for (int i = 0; i < uris.size(); i++) {
+            Uri u = uris.get(i);
+            if (u == null) continue;
+            if ("file".equals(u.getScheme())) {
+                File f = new File(u.getPath());
+                out.add(new StagedItem(f.getName(), f.length(), null, f, false, null));
+                continue;
+            }
+            String name = "file";
+            long size = -1;
+            Cursor cur = null;
+            try {
+                cur = cr.query(u, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null);
+                if (cur != null && cur.moveToFirst()) {
+                    String dn = cur.getString(0);
+                    if (dn != null && !dn.isEmpty()) name = dn;
+                    size = cur.isNull(1) ? -1 : cur.getLong(1);
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (cur != null) cur.close();
+            }
+            if ("file".equals(name) && u.getLastPathSegment() != null) {
+                String seg = u.getLastPathSegment();
+                int sl = seg.lastIndexOf('/');
+                if (sl >= 0 && sl + 1 < seg.length()) seg = seg.substring(sl + 1);
+                if (!seg.isEmpty()) name = seg;
+            }
+            ParcelFileDescriptor pfd = null;
+            try {
+                pfd = cr.openFileDescriptor(u, "r");
+            } catch (Exception ignored) {}
+            if (pfd != null) {
+                if (size <= 0) {
+                    long st = pfd.getStatSize();
+                    if (st > 0) size = st;
+                }
+                if (size >= 0) {
+                    out.add(new StagedItem(name, size, pfd, null, false, null));
                     continue;
                 }
-                Cursor cur = null;
-                try {
-                    cur = cr.query(u, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null);
-                    if (cur != null && cur.moveToFirst()) { name = cur.getString(0); size = cur.isNull(1) ? -1 : cur.getLong(1); }
-                } catch (Exception ignored) {} finally { if (cur != null) cur.close(); }
-                names.add(name); sizes.add(size); if (size > 0) total += size;
+                // 管道类虚拟流（statSize < 0）：落盘到私有 outbox 缓存以拿到准确字节数
+                InputStream pin = new ParcelFileDescriptor.AutoCloseInputStream(pfd);
+                out.add(stageStreamToCache(outboxDir, i, name, pin));
+                continue;
             }
-            for (int k = 0; k < uris.size(); k++) {
-                final String name = names.get(k);
-                long size = sizes.get(k);
-                try {
-                    InputStream in = cr.openInputStream(uris.get(k));
-                    Packet p = new Packet(SHARE).set("filename", name).set("numberOfFiles", uris.size()).set("totalPayloadSize", total)
-                            .set("lastModified", System.currentTimeMillis()).set("open", false);
-                    final int nid = 50000 + (name.hashCode() & 0xFFF);
-                    final String dn = d.name;
-                    long t0 = System.currentTimeMillis();
-                    boolean ok = Payloads.send(l, d, p, in, size, new Payloads.Progress() {
-                        public void update(long done, long t) { s.progressNotif(nid, "发送 " + name + " → " + dn, done, t); }
-                    });
-                    long ms = Math.max(1, System.currentTimeMillis() - t0);
-                    s.getSystemService(NotificationManager.class).cancel(nid);
-                    String detail = ok ? ("发往 " + d.name + "（" + human(size) + "，" + human(size * 1000 / ms) + "/s）") : ("发往 " + d.name + " 失败");
-                    s.log("发送 " + name + " → " + d.name + "：" + (ok ? "完成" : "失败"));
-                    s.notifyMsg(52000 + (name.hashCode() & 0xFF), (ok ? "✓ 已发送 " : "✗ 发送失败：") + name, detail, null);
-                } catch (Exception e) {
-                    s.log("发送 " + name + " 失败：" + e.getMessage());
-                    s.notifyMsg(52000 + (name.hashCode() & 0xFF), "✗ 发送失败：" + name, String.valueOf(e.getMessage()), null);
+            // openFileDescriptor 不可用时，趁权限有效直接读取流暂存到私有缓存
+            try {
+                InputStream raw = cr.openInputStream(u);
+                if (raw == null) {
+                    out.add(new StagedItem(name, -1, null, null, false, "无法读取共享文件流"));
+                } else {
+                    out.add(stageStreamToCache(outboxDir, i, name, raw));
                 }
+            } catch (Exception e) {
+                out.add(new StagedItem(name, -1, null, null, false, String.valueOf(e.getMessage())));
+            }
+        }
+        return out;
+    }
+
+    private static StagedItem stageStreamToCache(File outboxDir, int idx, String name, InputStream in) {
+        OutputStream os = null;
+        File tmp = null;
+        try {
+            outboxDir.mkdirs();
+            String safe = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+            tmp = new File(outboxDir, System.currentTimeMillis() + "_" + idx + "_" + safe);
+            os = new FileOutputStream(tmp);
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            long total = 0;
+            while ((n = in.read(buf)) > 0) {
+                os.write(buf, 0, n);
+                total += n;
+            }
+            os.flush();
+            return new StagedItem(name, total, null, tmp, true, null);
+        } catch (Exception e) {
+            if (tmp != null) { try { tmp.delete(); } catch (Exception ignored) {} }
+            return new StagedItem(name, -1, null, null, false, String.valueOf(e.getMessage()));
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+            try { if (os != null) os.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    static void shareUris(final Context c, final String id, final List<Uri> uris) {
+        // 在调用线程（ShareActivity / MainActivity 尚未销毁前）立刻捕获 FD，避免后台排队期间临时 URI 权限过期
+        final List<StagedItem> staged = stageUris(c, uris);
+        shareStaged(id, staged);
+    }
+
+    static void shareStaged(final String id, final List<StagedItem> items) {
+        if (items == null || items.isEmpty()) return;
+        new Thread(new Runnable() { public void run() {
+            try {
+                LinkManager l = lm;
+                LinkService s = inst;
+                if (l == null || s == null) return;
+                LinkManager.Device d = l.device(id);
+                if (d == null) return;
+                long total = 0;
+                for (StagedItem it : items) {
+                    if (it.size > 0) total += it.size;
+                }
+                for (int k = 0; k < items.size(); k++) {
+                    final StagedItem it = items.get(k);
+                    final String name = it.name;
+                    final long size = it.size;
+                    try {
+                        // 批量发送间隙若连接短暂重连，最多等待 6 秒并主动广播唤醒
+                        if (!d.isConnected()) {
+                            l.announce();
+                            for (int w = 0; w < 12 && !d.isConnected(); w++) {
+                                try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
+                            }
+                        }
+                        InputStream in = it.open();
+                        Packet p = new Packet(SHARE).set("filename", name).set("numberOfFiles", items.size()).set("totalPayloadSize", total)
+                                .set("lastModified", System.currentTimeMillis()).set("open", false);
+                        final int nid = 50000 + (name.hashCode() & 0xFFF);
+                        final String dn = d.name;
+                        long t0 = System.currentTimeMillis();
+                        boolean ok = Payloads.send(l, d, p, in, size, new Payloads.Progress() {
+                            public void update(long done, long t) { s.progressNotif(nid, "发送 " + name + " → " + dn, done, t); }
+                        });
+                        long ms = Math.max(1, System.currentTimeMillis() - t0);
+                        s.getSystemService(NotificationManager.class).cancel(nid);
+                        String detail = ok ? ("发往 " + d.name + "（" + human(size) + "，" + human(size * 1000 / ms) + "/s）") : ("发往 " + d.name + " 失败");
+                        s.log("发送 " + name + " → " + d.name + "：" + (ok ? "完成" : "失败"));
+                        s.notifyMsg(52000 + (name.hashCode() & 0xFF), (ok ? "✓ 已发送 " : "✗ 发送失败：") + name, detail, null);
+                    } catch (Exception e) {
+                        s.log("发送 " + name + " 失败：" + e.getMessage());
+                        s.notifyMsg(52000 + (name.hashCode() & 0xFF), "✗ 发送失败：" + name, String.valueOf(e.getMessage()), null);
+                    } finally {
+                        it.closeQuietly();
+                    }
+                }
+            } finally {
+                for (StagedItem it : items) it.closeQuietly();
             }
         } }).start();
     }

@@ -46,8 +46,12 @@ public class MainActivity extends Activity {
     private LinearLayout cover;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private String hub = null;
+    private boolean pageLoaded = false;
+    private int connectGen = 0;
+    private final Runnable retryConnect = new Runnable() { public void run() { if (!isFinishing() && !isDestroyed()) connect(); } };
     private ValueCallback<Uri[]> fileCb;
     private StarField sky;
+    private LinearLayout waitActions;
     static final String[] THEME_KEYS = {"nebula", "aurora", "gold", "crimson", "ice", "deep"};
     private int themeIdx() { String t = Beacon.prefs(this).getString("theme", "nebula"); for (int i = 0; i < THEME_KEYS.length; i++) if (THEME_KEYS[i].equals(t)) return i; return 0; }
     private int accent() { try { return Color.parseColor(Beacon.prefs(this).getString("accent", "")); } catch (Exception e) { return StarField.accent(themeIdx()); } }
@@ -84,12 +88,24 @@ public class MainActivity extends Activity {
         web.setBackgroundColor(Color.TRANSPARENT);
         web.setWebViewClient(new WebViewClient() {
             @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
-                if (r.isForMainFrame()) { show("连不上群星：" + e.getDescription() + "\n重新找…"); ui.postDelayed(new Runnable() { public void run() { connect(); } }, 3000); }
+                if (r.isForMainFrame()) {
+                    pageLoaded = false;
+                    show("连不上群星：" + e.getDescription() + "\n重新找…");
+                    ui.removeCallbacks(retryConnect);
+                    ui.postDelayed(retryConnect, 3000);
+                }
             }
-            @Override public void onPageFinished(WebView v, String url) { if (url != null && !url.contains("/login")) { cover.setVisibility(View.GONE); if (star != null) star.setVisibility(View.GONE); } }
+            @Override public void onPageFinished(WebView v, String url) {
+                if (url != null && !url.contains("/login")) {
+                    pageLoaded = true;
+                    cover.setVisibility(View.GONE);
+                    if (star != null) star.setVisibility(View.GONE);
+                    if (sky != null) sky.setVisibility(View.GONE);
+                }
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
                 Uri u = r.getUrl();
-                if (hub != null && hub.equals(u.getHost() + ":" + u.getPort())) return false;
+                if (hub != null && sameOrigin(hub, u)) return false;
                 try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception ignored) { }   // 外部链接交给浏览器
                 return true;
             }
@@ -139,20 +155,52 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
         int m = (int) (16 * getResources().getDisplayMetrics().density); sp.setMargins(m, m, m, m + m);
         root.addView(star, sp);
-        // 电脑经星链发来中台地址 + 口令（配对过才会发）→ 自动连上
-        cfgRx = new BroadcastReceiver() { public void onReceive(Context c, Intent i) { ui.post(new Runnable() { public void run() { recreate(); } }); } };
+        // 电脑经星链发来中台地址 + 口令（配对过才会发）→ 仅在尚未连上面板时就地重连，绝不调用 recreate() 造成反复重启与残影
+        cfgRx = new BroadcastReceiver() {
+            public void onReceive(Context c, Intent i) {
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (pageLoaded && hub != null && cover.getVisibility() != View.VISIBLE) return;
+                        if (Beacon.configured(MainActivity.this)) {
+                            if (waitActions != null) { cover.removeView(waitActions); waitActions = null; }
+                            connect();
+                        }
+                    }
+                });
+            }
+        };
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(cfgRx, new IntentFilter(Beacon.CFG_ACTION), Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(cfgRx, new IntentFilter(Beacon.CFG_ACTION));
         if (Beacon.configured(this)) connect(); else waitPairing();
     }
     private BroadcastReceiver cfgRx;
-    @Override protected void onDestroy() { try { unregisterReceiver(cfgRx); } catch (Exception ignored) { } super.onDestroy(); }
+    @Override protected void onDestroy() {
+        connectGen++;
+        ui.removeCallbacksAndMessages(null);
+        try { unregisterReceiver(cfgRx); } catch (Exception ignored) { }
+        if (web != null) {
+            try {
+                web.stopLoading();
+                ViewGroup p = (ViewGroup) web.getParent();
+                if (p != null) p.removeView(web);
+                web.destroy();
+            } catch (Exception ignored) { }
+            web = null;
+        }
+        super.onDestroy();
+    }
     private void openLink() { startActivity(new Intent(this, com.starry.link.android.MainActivity.class)); }
 
     /** 还没拿到中台地址：引导进入分步新手向导（权限授权 → 配对电脑 → 自动下发地址和口令） */
     private void waitPairing() {
         cover.setVisibility(View.VISIBLE);
+        if (sky != null) sky.setVisibility(View.VISIBLE);
         msg.setText("欢迎使用群星\n\n只需 3 步完成权限授权并连上你的电脑，\n电脑会自动同步地址与加密口令，无需手动填写");
+        if (waitActions != null) { cover.removeView(waitActions); waitActions = null; }
+        waitActions = new LinearLayout(this);
+        waitActions.setOrientation(LinearLayout.VERTICAL);
+        waitActions.setGravity(Gravity.CENTER_HORIZONTAL);
         Button start = new Button(this);
         start.setText("✨ 开始配置（3 步连上电脑）");
         start.setAllCaps(false);
@@ -166,12 +214,13 @@ public class MainActivity extends Activity {
                 overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
             }
         });
-        cover.addView(start, slp);
+        waitActions.addView(start, slp);
 
         Button manual = new Button(this); manual.setText("手动填写地址（备用）"); manual.setAllCaps(false); manual.setTextColor(0x99A4ADC2);
         manual.setBackgroundColor(Color.TRANSPARENT);
         manual.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { setupForm(); } });
-        cover.addView(manual);
+        waitActions.addView(manual);
+        cover.addView(waitActions);
 
         if (!getSharedPreferences("link", MODE_PRIVATE).getBoolean("wizard_done", false)) {
             ui.postDelayed(new Runnable() {
@@ -198,30 +247,55 @@ public class MainActivity extends Activity {
         return true;
     }
 
-    private void show(final String s) { ui.post(new Runnable() { public void run() { cover.setVisibility(View.VISIBLE); if (star != null) star.setVisibility(View.VISIBLE); msg.setText(s); } }); }
+    private void show(final String s) {
+        ui.post(new Runnable() {
+            public void run() {
+                if (isFinishing() || isDestroyed()) return;
+                if (sky != null) sky.setVisibility(View.VISIBLE);
+                cover.setVisibility(View.VISIBLE);
+                if (star != null) star.setVisibility(View.VISIBLE);
+                msg.setText(s);
+            }
+        });
+    }
 
-    /** 按顺序试每个地址，第一个能连上的就用 */
+    private static boolean sameOrigin(String base, Uri u) {
+        if (base == null || u == null || u.getHost() == null) return false;
+        Uri bu = Uri.parse(Beacon.baseUrl(base));
+        if (bu.getHost() == null || !bu.getHost().equalsIgnoreCase(u.getHost())) return false;
+        int bp = bu.getPort() > 0 ? bu.getPort() : ("https".equalsIgnoreCase(bu.getScheme()) ? 443 : 80);
+        int up = u.getPort() > 0 ? u.getPort() : ("https".equalsIgnoreCase(u.getScheme()) ? 443 : 80);
+        return bp == up;
+    }
+
+    /** 按顺序试每个地址（内网直连 → 常驻主机 HTTPS/IP → Tailscale），第一个能连上的就用 */
     private void connect() {
-        show("正在找电脑上的群星…");
+        final int gen = ++connectGen;
+        ui.removeCallbacks(retryConnect);
+        show("正在找电脑或常驻主机上的群星…");
         new Thread(new Runnable() { public void run() {
             final String key = Beacon.secret(MainActivity.this);
             for (String h : Beacon.hubs(MainActivity.this).split(",")) {
+                if (gen != connectGen || isFinishing() || isDestroyed()) return;
                 h = h.trim(); if (h.isEmpty()) continue;
+                final String base = Beacon.baseUrl(h);
                 try {
-                    HttpURLConnection c = (HttpURLConnection) new URL("http://" + h + "/api/agent/ping?id=" + Beacon.id(MainActivity.this)).openConnection();
+                    HttpURLConnection c = (HttpURLConnection) new URL(base + "/api/agent/ping?id=" + Beacon.id(MainActivity.this)).openConnection();
                     c.setConnectTimeout(2500); c.setReadTimeout(3000);
                     c.setRequestProperty("Authorization", "Bearer " + key);
                     int code = c.getResponseCode(); c.disconnect();
                     if (code == 200) {
-                        hub = h;
-                        final String url = "http://" + h + "/login?key=" + URLEncoder.encode(key, "UTF-8");
-                        ui.post(new Runnable() { public void run() { web.loadUrl(url); } });
+                        if (gen != connectGen || isFinishing() || isDestroyed()) return;
+                        hub = base;
+                        final String url = base + "/login?key=" + URLEncoder.encode(key, "UTF-8");
+                        ui.post(new Runnable() { public void run() { if (gen == connectGen && web != null && !isFinishing() && !isDestroyed()) web.loadUrl(url); } });
                         return;
                     }
                 } catch (Exception ignored) { }
             }
-            show("找不到电脑上的群星\n（电脑开着吗？同一个 Wi-Fi 或 Tailscale 连着吗？）\n10 秒后再试");
-            ui.postDelayed(new Runnable() { public void run() { connect(); } }, 10000);
+            if (gen != connectGen || isFinishing() || isDestroyed()) return;
+            show("找不到群星主机\n（电脑或常驻服务器开着吗？网络或 Tailscale 连着吗？）\n10 秒后再试");
+            ui.postDelayed(retryConnect, 10000);
         }}).start();
     }
 
@@ -235,7 +309,7 @@ public class MainActivity extends Activity {
         cover.addView(card, new LinearLayout.LayoutParams(Math.min(getResources().getDisplayMetrics().widthPixels - 120, 1100), -2));
         LinearLayout box = cover; cover = card;
         TextView t = new TextView(this); t.setText("✦ 连接群星"); t.setTextSize(24); t.setTextColor(accent()); t.setShadowLayer(16, 0, 0, accent()); cover.addView(t);
-        final EditText h = new EditText(this); h.setHint("电脑地址，例如 192.168.0.229:8787,100.79.92.113:8787"); h.setText("192.168.0.229:8787,100.79.92.113:8787"); h.setTextColor(Color.WHITE); cover.addView(h);
+        final EditText h = new EditText(this); h.setHint("主机地址（逗号分隔，支持 https:// 常驻主机），如 192.168.0.229:8787,https://starry.example.com"); h.setText("192.168.0.229:8787,100.79.92.113:8787"); h.setTextColor(Color.WHITE); cover.addView(h);
         final EditText k = new EditText(this); k.setHint("口令（群星 config.json 的 beacon.secret）"); k.setTextColor(Color.WHITE); cover.addView(k);
         final EditText i = new EditText(this); i.setHint("这台设备在群星里的 id，例如 pad"); i.setText(Build.MODEL.toLowerCase().replace(' ', '-')); i.setTextColor(Color.WHITE); cover.addView(i);
         Button go = new Button(this); go.setText("连接"); go.setTextColor(Color.WHITE); go.setBackground(StarField.button(this, accent(), true));
